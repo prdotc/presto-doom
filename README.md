@@ -12,6 +12,8 @@
 - Firmware and game data fit together in flash. Once it’s installed, all you need is USB power and the pad.
 - Frame rate averaged **23.2 FPS at 150 MHz** in my DEMO1 test on the Presto. I’d like to get that up to 30 FPS.
 
+I coded this Presto port with Codex using Astra 6.2.
+
 ## Quick Play
 
 The shareware UF2 contains DOOM’s first episode, **Knee-Deep in the Dead**. Use the playable file named `presto-doom-doom1.uf2`. If you’re starting from a source checkout, the [build steps](#building) put it in `firmware/`.
