@@ -2,7 +2,7 @@
 
 **Can it run DOOM? Hell yea, the Presto can!** Plug in the Qw/ST Pad, hear the shotgun through the built-in speaker, watch the rear LEDs go red when you get shot, turn on God Mode through the Options menu and play DOOM across the entire square screen.
 
-[![DOOM running on a Pimoroni Presto with the Qw/ST Pad connected](images/presto-doom.jpg)](https://youtu.be/rSuziINoNgs)
+[![DOOM running on a Pimoroni Presto with the Qw/ST Pad connected](presto-doom.jpg)](https://youtu.be/rSuziINoNgs)
 
 [Watch Presto Doom gameplay on YouTube](https://youtu.be/rSuziINoNgs)
 
