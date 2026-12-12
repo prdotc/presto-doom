@@ -1,0 +1,10 @@
+/build/
+*.uf2
+*.[Ww][Aa][Dd]
+*.[Ww][Hh][Dd]
+*.[Ww][Hh][Xx]
+*.elf
+*.bin
+.DS_Store
+._*
+__pycache__/

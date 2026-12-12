@@ -1,0 +1,158 @@
+--- st7701-60.cpp
++++ st7701-60-dma.cpp
+@@ -122,14 +122,23 @@
+ 
+ static ST7701* st7701_inst;
+ 
+-// This ISR is triggered whenever the timing SM's FIFO is not full
+-void __isr __no_inline_not_in_flash_func(timing_isr)() {
+-    st7701_inst->drive_timing();
++// Keep the timing stream in SRAM so scanout continues during flash writes.
++static uint32_t timing_words[TIMING_V_FRONT * 4];
++static uint32_t *timing_start = timing_words;
++static int timing_data_dma, timing_reload_dma;
++
++// DMA reads the next physical scanline address after each RGB565 transfer.
++static uint16_t *pixel_rows[DISPLAY_HEIGHT + 1];
++
++static void prepare_pixel_rows(uint16_t *base, unsigned width, unsigned row_shift) {
++    for (unsigned row = 0; row < DISPLAY_HEIGHT; ++row)
++        pixel_rows[row] = base + width * (row >> row_shift);
++    pixel_rows[DISPLAY_HEIGHT] = nullptr; // Null trigger ends the chain at vblank.
+ }
+ 
+-void __not_in_flash_func(ST7701::drive_timing)()
+-{
+-    while (!pio_sm_is_tx_fifo_full(st_pio, timing_sm)) {
++static void prepare_timing_words(bool line_irqs) {
++    unsigned timing_phase = 0, timing_row = 0;
++    for (uint32_t &word : timing_words) {
+         uint32_t instr;
+         switch (timing_phase) {
+             case 0:
+@@ -137,7 +146,6 @@
+                 instr = 0x4000B042u;  // HSYNC high, NOP
+                 if (timing_row >= TIMING_V_PULSE) instr |= 0x80000000u;  // VSYNC high if not in VSYNC pulse
+                 instr |= (TIMING_H_FRONT - 3) << 16;
+-                pio_sm_put(st_pio, timing_sm, instr);
+                 break;
+ 
+             case 1:
+@@ -145,7 +153,6 @@
+                 instr = 0x0000B042u;  // HSYNC low, NOP
+                 if (timing_row >= TIMING_V_PULSE) instr |= 0x80000000u;  // VSYNC high if not in VSYNC pulse
+                 instr |= (TIMING_H_PULSE - 3) << 16;
+-                pio_sm_put(st_pio, timing_sm, instr);
+                 break;
+ 
+             case 2:
+@@ -155,7 +162,6 @@
+                 if (timing_row >= TIMING_V_BACK && timing_row < TIMING_V_DISPLAY) instr |= 0xD004u;  // IRQ 4, triggers the data SM
+                 else instr |= 0xB042u;  // NOP
+                 instr |= (TIMING_H_BACK - 3) << 16;
+-                pio_sm_put(st_pio, timing_sm, instr);
+                 //printf(".\n");
+                 break;
+ 
+@@ -163,16 +169,16 @@
+                 // Display, trigger next frame at frame end
+                 instr = 0x40000000u;  // HSYNC high
+                 if (timing_row == TIMING_V_DISPLAY) instr |= 0xD001u;  // irq 1, to trigger queueing DMA for a new frame
+-                else if (timing_row >= TIMING_V_BACK - 1 && timing_row < TIMING_V_DISPLAY) instr |= 0xD000u;  // irq 0, to trigger queueing DMA for a new line
++                else if (line_irqs && timing_row >= TIMING_V_BACK - 1 && timing_row < TIMING_V_DISPLAY) instr |= 0xD000u;  // irq 0, to trigger queueing DMA for a new line
+                 else instr |= 0xB042u;  // NOP
+                 if (timing_row >= TIMING_V_PULSE) instr |= 0x80000000u;  // VSYNC high if not in VSYNC pulse
+                 instr |= (TIMING_H_DISPLAY - 3) << 16;
+-                pio_sm_put(st_pio, timing_sm, instr);
+ 
+                 if (++timing_row >= TIMING_V_FRONT) timing_row = 0;
+                 break;
+         }
+ 
++        word = instr;
+         timing_phase = (timing_phase + 1) & 3;
+     }
+ }
+@@ -205,6 +211,7 @@
+     if (next_framebuffer) {
+         framebuffer = next_framebuffer;
+         next_framebuffer = nullptr;
++        if (!PRESTO_FRAME_REFERENCE && !palette) prepare_pixel_rows(framebuffer, width, row_shift);
+     }
+ 
+     next_line_addr = 0;
+@@ -226,6 +233,7 @@
+     pio_sm_set_enabled(st_pio, parallel_sm, true);
+     display_row = 0;
+     next_line_addr = framebuffer;
++    if (!PRESTO_FRAME_REFERENCE && !palette) dma_channel_set_read_addr(st_dma2, pixel_rows + 1, false);
+     dma_channel_set_read_addr(st_dma, framebuffer, true);
+ 
+     waiting_for_vsync = false;
+@@ -375,8 +383,9 @@
+ 
+         config = dma_channel_get_default_config(st_dma2);
+         channel_config_set_transfer_data_size(&config, DMA_SIZE_32);
+-        channel_config_set_read_increment(&config, false);
+-        dma_channel_configure(st_dma2, &config, &dma_hw->ch[st_dma].al3_read_addr_trig, &next_line_addr, 1, false);
++        if (!PRESTO_FRAME_REFERENCE) prepare_pixel_rows(framebuffer, width, row_shift);
++        channel_config_set_read_increment(&config, !PRESTO_FRAME_REFERENCE);
++        dma_channel_configure(st_dma2, &config, &dma_hw->ch[st_dma].al3_read_addr_trig, PRESTO_FRAME_REFERENCE ? (const volatile void *)&next_line_addr : pixel_rows + 1, 1, false);
+       }
+       else {
+         st_dma3 = dma_claim_unused_channel(true);
+@@ -414,14 +423,21 @@
+ 
+       printf("Setup screen timing\n");
+ 
+-      // Setup timing
+-      hw_set_bits(&st_pio->inte1, 0x010 << timing_sm);  // TX not full
+-      // Remove the MicroPython handler if it's set
+-      current = irq_get_exclusive_handler(pio_get_irq_num(st_pio, 1));
+-      if(current) irq_remove_handler(pio_get_irq_num(st_pio, 1), current);
+-      irq_set_exclusive_handler(pio_get_irq_num(st_pio, 1), timing_isr);
+-      irq_set_priority(pio_get_irq_num(st_pio, 1), 0x40);
+-      irq_set_enabled(pio_get_irq_num(st_pio, 1), true);
++      prepare_timing_words(PRESTO_FRAME_REFERENCE || palette != nullptr);
++      timing_data_dma = dma_claim_unused_channel(true);
++      timing_reload_dma = dma_claim_unused_channel(true);
++
++      // On completion, rewind the data channel's read address and trigger it.
++      auto reload = dma_channel_get_default_config(timing_reload_dma);
++      channel_config_set_read_increment(&reload, false);
++      dma_channel_configure(timing_reload_dma, &reload,
++          &dma_hw->ch[timing_data_dma].al3_read_addr_trig, &timing_start, 1, false);
++
++      auto timing = dma_channel_get_default_config(timing_data_dma);
++      channel_config_set_dreq(&timing, pio_get_dreq(st_pio, timing_sm, true));
++      channel_config_set_chain_to(&timing, timing_reload_dma);
++      dma_channel_configure(timing_data_dma, &timing, &st_pio->txf[timing_sm],
++          timing_words, count_of(timing_words), false);
+ 
+       hw_set_bits(&st_pio->inte0, 0x300); // IRQ 0
+       // Remove the MicroPython handler if it's set
+@@ -430,6 +446,7 @@
+       irq_set_exclusive_handler(pio_get_irq_num(st_pio, 0), end_of_line_isr);
+       irq_set_priority(pio_get_irq_num(st_pio, 0), 0x40);
+       irq_set_enabled(pio_get_irq_num(st_pio, 0), true);
++      dma_channel_start(timing_data_dma);
+     }
+ 
+   void ST7701::common_init() {
+@@ -525,9 +542,13 @@
+     current = irq_get_exclusive_handler(pio_get_irq_num(st_pio, 0));
+     if(current) irq_remove_handler(pio_get_irq_num(st_pio, 0), current);
+ 
+-    irq_set_enabled(pio_get_irq_num(st_pio, 1), false);
+-    current = irq_get_exclusive_handler(pio_get_irq_num(st_pio, 1));
+-    if(current) irq_remove_handler(pio_get_irq_num(st_pio, 1), current);
++    // Disable both channels before aborting so neither can restart its peer.
++    hw_clear_bits(&dma_hw->ch[timing_data_dma].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
++    hw_clear_bits(&dma_hw->ch[timing_reload_dma].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
++    dma_channel_cleanup(timing_data_dma);
++    dma_channel_cleanup(timing_reload_dma);
++    dma_channel_unclaim(timing_data_dma);
++    dma_channel_unclaim(timing_reload_dma);
+ 
+     next_line_addr = 0;
+     if(dma_channel_is_claimed(st_dma)) {

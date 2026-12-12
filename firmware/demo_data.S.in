@@ -1,0 +1,7 @@
+.section .rodata.presto_whx,"a",%progbits
+.balign 4
+.global presto_whx
+.type presto_whx, %object
+presto_whx:
+.incbin "@DEMO_DATA@"
+.size presto_whx, .-presto_whx

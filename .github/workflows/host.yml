@@ -1,0 +1,34 @@
+name: Host tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        compiler: [gcc, clang]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: make check
+        env:
+          CC: ${{ matrix.compiler }}
+          CFLAGS: -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+      - name: Fetch pinned engine for pad and converter builds
+        run: |
+          git init -q build/rp2040-doom
+          git -C build/rp2040-doom fetch --depth 1 https://github.com/kilograham/rp2040-doom.git 29a453c980918a03e40fc8b69b024e7a3bdb5dc2
+          git -C build/rp2040-doom checkout --detach FETCH_HEAD
+          git -C build/rp2040-doom apply --check "$PWD/patches/presto-demo.patch"
+      - run: make check-pad
+        env:
+          CXX: ${{ matrix.compiler == 'gcc' && 'g++' || 'clang++' }}
+          CXXFLAGS: -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+
+      - name: Build the native WAD converter
+        env:
+          CC: ${{ matrix.compiler }}
+          CXX: ${{ matrix.compiler == 'gcc' && 'g++' || 'clang++' }}
+        run: |
+          cmake -S tools/whd_gen -B build/converter -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/converter --target whd_gen --parallel

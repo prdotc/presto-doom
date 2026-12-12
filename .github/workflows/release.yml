@@ -1,0 +1,55 @@
+name: Release shareware
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') && vars.DOOM1_WHX_DISTRIBUTION_CLEARED == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install pinned build tools
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cmake-env"
+          "$RUNNER_TEMP/cmake-env/bin/pip" install cmake==3.31.6
+          echo "$RUNNER_TEMP/cmake-env/bin" >> "$GITHUB_PATH"
+          cd "$RUNNER_TEMP"
+          archive=arm-gnu-toolchain-13.3.rel1-x86_64-arm-none-eabi.tar.xz
+          curl --fail --location --retry 3 -o "$archive" "https://developer.arm.com/-/media/Files/downloads/gnu/13.3.rel1/binrel/$archive"
+          echo "95c011cee430e64dd6087c75c800f04b9c49832cc1000127a92a97f9c8d83af4  $archive" | sha256sum -c -
+          tar -xf "$archive"
+          echo "$RUNNER_TEMP/${archive%.tar.xz}/bin" >> "$GITHUB_PATH"
+      - name: Fetch cleared menu artwork
+        env:
+          MENU_FONT_URL: ${{ secrets.PRESTO_MENU_FONT_URL }}
+        run: |
+          mkdir -p build
+          curl --fail --show-error --silent --location --proto '=https' "$MENU_FONT_URL" -o build/font.wad
+      - name: Build and verify Episode 1
+        run: |
+          tools/fetch_sources.sh
+          make check check-pad
+          echo "87ea79020578fa2e72fc204f67ff2ce45bd73a266a369670da7a019028b0d893  build/rp2040-doom/doom1.whx" | sha256sum -c -
+          tools/build_display.sh
+          PRESTO_WHD= PRESTO_TIMING_DMA=1 PRESTO_PIEZO_GAIN=1 tools/build_demo.sh
+      - name: Package matching source and notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/presto-doom-source"
+          mkdir -p "$src/upstream"
+          git archive "$GITHUB_SHA" | tar -x -C "$src"
+          for dep in rp2040-doom pico-sdk pico-extras picotool presto pimoroni-pico; do
+            mkdir "$src/upstream/$dep"
+            git -C "build/$dep" archive HEAD -- . ':!doom1.whx' ':!examples' ':!docs' | tar -x -C "$src/upstream/$dep"
+          done
+          tar -czf build/presto-doom-source.tar.gz -C "$RUNNER_TEMP" presto-doom-source
+      - name: Publish the tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            firmware/presto-doom-doom1.uf2 build/presto-doom-source.tar.gz

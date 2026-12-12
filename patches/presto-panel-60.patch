@@ -1,0 +1,22 @@
+--- st7701.cpp
++++ st7701.cpp
+@@ -329,7 +329,8 @@
+       }
+       else
+       {
+-        sm_config_set_clkdiv(&c, clk_div);
++        sm_config_set_clkdiv(&c, width == 240 && !palette ?
++          sys_clk_hz / (2.0f * (TIMING_H_FRONT + TIMING_H_PULSE + TIMING_H_BACK + TIMING_H_DISPLAY) * TIMING_V_FRONT * 60) : clk_div);
+       }
+ 
+       pio_sm_init(st_pio, parallel_sm, parallel_offset, &c);
+@@ -343,7 +344,8 @@
+       sm_config_set_sideset_pins(&c, lcd_dot_clk);
+       sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_TX);
+       sm_config_set_out_shift(&c, false, true, 32);
+-      sm_config_set_clkdiv(&c, clk_div);
++      sm_config_set_clkdiv(&c, width == 240 && !palette ?
++          sys_clk_hz / (2.0f * (TIMING_H_FRONT + TIMING_H_PULSE + TIMING_H_BACK + TIMING_H_DISPLAY) * TIMING_V_FRONT * 60) : clk_div);
+ 
+       pio_sm_init(st_pio, timing_sm, timing_offset, &c);
+       pio_sm_set_enabled(st_pio, timing_sm, true);

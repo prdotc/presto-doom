@@ -1,0 +1,1686 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3b95cca..d40dcd7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -97,3 +97,5 @@ configure_file(src/setup/setup-manifest.xml.in src/setup/setup-manifest.xml)
+ foreach(SUBDIR textscreen midiproc opl pcsound src)
+     add_subdirectory("${SUBDIR}")
+ endforeach()
++
++include("${PRESTO_PROJECT}/firmware/engine.cmake")
+diff --git a/opl/slot_render_pico.S b/opl/slot_render_pico.S
+index 7fecf35..467a6bb 100644
+--- a/opl/slot_render_pico.S
++++ b/opl/slot_render_pico.S
+@@ -62,7 +62,11 @@ decay_rate_def_table:
+     .byte ST_NORMAL, ST_NORMAL, ST_NORMAL, ST_NORMAL
+     .byte ST_NORMAL, ST_FAST, ST_FAST2, ST_FOUR
+ 
++#if PRESTO_AUDIO_RAM
++.section .time_critical.slot_render_asm, "ax", %progbits
++#else
+ .section .text.slot_render_asm
++#endif
+ #include "pico/asm_helper.S"
+ #include "hardware/regs/sio.h"
+ 
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index a752924..c192f2c 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -484,7 +484,7 @@ function(add_doom_tiny SUFFIX RENDER_LIB)
+     target_link_libraries(doom_tiny${SUFFIX} PRIVATE small_doom_common)
+ 
+     if (PICO_SDK)
+-        pico_set_float_implementation(doom_tiny${SUFFIX} none)
++        # The Presto ST7701 driver computes its PIO clock divider using float.
+         pico_set_double_implementation(doom_tiny${SUFFIX} none)
+         pico_add_extra_outputs(doom_tiny${SUFFIX})
+     endif()
+@@ -500,9 +500,6 @@ function(add_doom_tiny SUFFIX RENDER_LIB)
+ 
+         #NO_DRAW_MENU=1
+         # SDK minimilization
+-        PICO_TIME_DEFAULT_ALARM_POOL_DISABLED=1
+-        PICO_TIME_DEFAULT_ALARM_POOL_MAX_TIMERS=1
+-        PICO_DISABLE_SHARED_IRQ_HANDLERS=1
+         PICO_USE_OPTIMISTIC_SBRK=1
+ 
+         # MUSIC
+@@ -510,7 +507,7 @@ function(add_doom_tiny SUFFIX RENDER_LIB)
+         USE_DIRECT_MIDI_LUMP=1
+ 
+         NO_USE_NET=1 # standard networking
+-        USE_PICO_NET=1
++        USE_PICO_NET=0
+         # for vgaboard
+         PICO_DEFAULT_I2C=1
+         PICO_DEFAULT_I2C_SDA_PIN=18
+@@ -556,7 +553,7 @@ function(add_doom_tiny SUFFIX RENDER_LIB)
+ 
+         NO_USE_BOUND_CONFIG=1
+ 
+-        USE_FPS=1
++        USE_FPS=0
+ 
+ #        PICO_DOOM_INFO=1
+     )
+@@ -638,28 +635,7 @@ if (PICO_SDK)
+     target_compile_definitions(doom_tiny PRIVATE
+             TINY_WAD_ADDR=0x10040000
+     )
+-    target_link_libraries(doom_tiny PRIVATE tiny_settings)
+-    add_doom_tiny(_nost render_newhope)
+-
+-    target_compile_definitions(doom_tiny_nost PRIVATE
+-            # NO_USE_FINALE_CAST=1 # note this is only used by doom II but doesnt take that much more space
+-            TINY_WAD_ADDR=0x10048000
+-            )
+-    if (PICO_ON_DEVICE)
+-        suppress_tinyusb_warnings()
+-        add_doom_tiny(_usb render_newhope)
+-        target_link_libraries(doom_tiny_usb PRIVATE tiny_settings pico_cd)
+-        target_compile_definitions(doom_tiny_usb PRIVATE
+-                USB_SUPPORT=1
+-                TINY_WAD_ADDR=0x10042000 # ugh tinyusb is >8K currently!!
+-        )
+-        add_doom_tiny(_nost_usb render_newhope)
+-        target_link_libraries(doom_tiny_nost_usb PRIVATE pico_cd)
+-        target_compile_definitions(doom_tiny_nost_usb PRIVATE
+-                USB_SUPPORT=1
+-                TINY_WAD_ADDR=0x10048000
+-                )
++    if (NOT PRESTO_WHD)
++        target_link_libraries(doom_tiny PRIVATE tiny_settings)
+     endif()
+ endif()
+-
+-
+diff --git a/src/d_loop.c b/src/d_loop.c
+index ca685db..b77e2ec 100644
+--- a/src/d_loop.c
++++ b/src/d_loop.c
+@@ -595,7 +595,7 @@ static void SinglePlayerClear(ticcmd_set_t *set) {
+ // TryRunTics
+ //
+ 
+-void TryRunTics(void) {
++static void RunTics(boolean wait) {
+     int i;
+     int lowtic;
+     int entertic;
+@@ -625,6 +625,8 @@ void TryRunTics(void) {
+ 
+     availabletics = lowtic - gametic / ticdup;
+ 
++    if (!wait && availabletics <= 0) return;
++
+     // decide how many tics to run
+ 
+     if (new_sync) {
+@@ -702,11 +704,13 @@ void TryRunTics(void) {
+                 local_playeringame[j] = set->cmds[j].ingame;
+                 lplayer_count += local_playeringame[j];
+             }
++#if USE_PICO_NET
+             if (net_client_connected && lplayer_count < 2) {
+                 net_client_connected = false;
+                 piconet_stop();
+             }
+ #endif
++#endif
+ 
+ //#define DUMP_TICS PICO_BUILD
+ #if DUMP_TICS
+@@ -934,4 +938,6 @@ void D_StartPicoNetGame() {
+     gametic = maketic = recvtic = 0;
+     net_client_connected = true;
+ }
+-#endif
+\ No newline at end of file
++#endif
++void TryRunTics(void) { RunTics(true); }
++void D_RunAvailableTics(void) { RunTics(false); }
+diff --git a/src/d_loop.h b/src/d_loop.h
+index aac6d30..a2d496c 100644
+--- a/src/d_loop.h
++++ b/src/d_loop.h
+@@ -61,6 +61,7 @@ void D_QuitNetGame (void);
+ 
+ //? how many ticks to run?
+ void TryRunTics (void);
++void D_RunAvailableTics(void);
+ 
+ // Called at start of game loop to initialize timers
+ void D_StartGameLoop(void);
+diff --git a/src/doom/am_map.c b/src/doom/am_map.c
+index 3a4dee5..56f7321 100644
+--- a/src/doom/am_map.c
++++ b/src/doom/am_map.c
+@@ -608,6 +608,15 @@ void AM_maxOutWindowScale(void)
+ 
+ 
+ //
++// Reveal walls, then things, then return to first-person play.
++void AM_CycleReveal(void)
++{
++    if (!automapactive) AM_Start();
++    cheating = (cheating + 1) % 3;
++    viewactive = cheating == 0;
++    if (viewactive) AM_Stop();
++}
++
+ // Handle events (user inputs) in automap mode
+ //
+ boolean
+diff --git a/src/doom/am_map.h b/src/doom/am_map.h
+index 572d238..bc98957 100644
+--- a/src/doom/am_map.h
++++ b/src/doom/am_map.h
+@@ -41,6 +41,7 @@ void AM_Drawer (void);
+ // Called to force the automap to quit
+ // if the level is completed while it is up.
+ void AM_Stop (void);
++void AM_CycleReveal(void);
+ 
+ 
+ extern cheatseq_t cheat_amap;
+diff --git a/src/doom/d_main.c b/src/doom/d_main.c
+index 01cb20e..5fe804d 100644
+--- a/src/doom/d_main.c
++++ b/src/doom/d_main.c
+@@ -94,6 +94,8 @@
+ //  calls all ?_Responder, ?_Ticker, and ?_Drawer,
+ //  calls I_GetTime, I_StartFrame, and I_StartTic
+ //
++extern void presto_trace_phase(unsigned phase);
++extern void presto_boot_stage(unsigned stage);
+ void D_DoomLoop (void);
+ 
+ // Location where savegames are stored
+@@ -461,6 +463,9 @@ boolean D_GrabMouseCallback(void)
+ //
+ //  D_RunFrame
+ //
++#include "pico/time.h"
++#include "frame_pacing.h"
++
+ void D_RunFrame()
+ {
+ #if !DOOM_TINY
+@@ -488,11 +493,19 @@ void D_RunFrame()
+     }
+ #endif
+ 
++    // Pace presentation separately from the 35 Hz command stream.
++    static PrestoFrameClock frame_clock;
++    if (time_us_64() < frame_clock.deadline)
++        sleep_until(from_us_since_boot(frame_clock.deadline));
++    presto_advance_frame(&frame_clock, time_us_64());
++
+     // frame syncronous IO operations
+     I_StartFrame ();
+ 
+-    TryRunTics (); // will run at least one tic
++    presto_trace_phase(1);
++    if (!wipestate) D_RunAvailableTics();
+ 
++    presto_trace_phase(2);
+     S_UpdateSounds (players[consoleplayer].mo);// move positional sounds
+ 
+     // Update display, next frame, with current state if no profiling is on
+@@ -510,9 +523,8 @@ void D_RunFrame()
+             I_FinishUpdate ();              // page flip or blit buffer
+         }
+ #else
+-        do {
+-            D_Display();
+-        } while (wipestate);
++        presto_trace_phase(3);
++        D_Display();
+ #endif
+     }
+ }
+@@ -544,6 +556,7 @@ void D_DoomLoop (void)
+     I_SetGrabMouseCallback(D_GrabMouseCallback);
+ #endif
+     I_InitGraphics();
++    presto_boot_stage(3);
+ #if USB_SUPPORT
+     printf("Sleeping 2s for USB devices\n"); // TinyUSB still grinds to a halt during connect/disconnect
+     absolute_time_t end_time = make_timeout_time_ms(2000);
+@@ -554,6 +567,7 @@ void D_DoomLoop (void)
+     EnableLoadingDisk();
+ 
+     TryRunTics();
++    presto_boot_stage(4);
+ 
+     V_RestoreBuffer();
+     R_ExecuteSetViewSize();
+@@ -632,25 +646,7 @@ void D_DoAdvanceDemo (void)
+     paused = false;
+     gameaction = ga_nothing;
+ 
+-#if !DOOM_TINY
+-    // The Ultimate Doom executable changed the demo sequence to add
+-    // a DEMO4 demo.  Final Doom was based on Ultimate, so also
+-    // includes this change; however, the Final Doom IWADs do not
+-    // include a DEMO4 lump, so the game bombs out with an error
+-    // when it reaches this point in the demo sequence.
+-
+-    // However! There is an alternate version of Final Doom that
+-    // includes a fixed executable.
+-
+-    if (gameversion == exe_ultimate || gameversion == exe_final)
+-#else
+-    // dont want to preserver above^
+-    if (gameversion == exe_ultimate)
+-#endif
+-      demosequence = (demosequence+1)%7;
+-    else
+-      demosequence = (demosequence+1)%6;
+-    
++    demosequence = 1;  // Repeat DEMO1 in attract mode.
+     switch (demosequence)
+     {
+       case 0:
+@@ -1350,6 +1346,7 @@ void D_DoomMain (void)
+ 
+     DEH_printf("Z_Init: Init zone memory allocation daemon. \n");
+     Z_Init ();
++    presto_boot_stage(1);
+ 
+ #if !NO_USE_NET
+     //!
+@@ -2040,12 +2037,13 @@ void D_DoomMain (void)
+ 
+     DEH_printf("R_Init: Init DOOM refresh daemon - ");
+     R_Init ();
++    presto_boot_stage(2);
+ 
+     DEH_printf("\nP_Init: Init Playloop state.\n");
+     P_Init ();
+ 
+     DEH_printf("S_Init: Setting up sound.\n");
+-    S_Init (sfxVolume * 8, musicVolume * 8);
++    S_Init (sfxVolume * 12, musicVolume * 12);
+ 
+ #if !USE_PICO_NET
+     DEH_printf("D_CheckNetGame: Checking network game status.\n");
+diff --git a/src/doom/d_net.c b/src/doom/d_net.c
+index c5b2040..3e341de 100644
+--- a/src/doom/d_net.c
++++ b/src/doom/d_net.c
+@@ -21,6 +21,7 @@
+ #include <stdlib.h>
+ 
+ #include "d_main.h"
++#include "r_main.h"
+ #include "m_argv.h"
+ #include "m_menu.h"
+ #include "m_misc.h"
+@@ -89,6 +90,7 @@ static void RunTic(ticcmd_t *cmds, boolean *ingame)
+     if (advancedemo)
+         D_DoAdvanceDemo ();
+ 
++    R_SaveCamera();
+     G_Ticker ();
+ }
+ 
+diff --git a/src/doom/g_game.c b/src/doom/g_game.c
+index f38b5e5..65c4105 100644
+--- a/src/doom/g_game.c
++++ b/src/doom/g_game.c
+@@ -2554,7 +2554,7 @@ void G_DoPlayDemo (void)
+     starttime = I_GetTime (); 
+ 
+     usergame = false; 
+-    demoplayback = true; 
++    demoplayback = true;
+ } 
+ 
+ //
+@@ -2644,7 +2644,4 @@ boolean G_CheckDemoStatus (void)
+ #endif
+ 	 
+     return false; 
+-} 
+- 
+- 
+- 
++}
+diff --git a/src/doom/m_menu.c b/src/doom/m_menu.c
+index a61968a..1a75809 100644
+--- a/src/doom/m_menu.c
++++ b/src/doom/m_menu.c
+@@ -44,6 +44,8 @@
+ 
+ 
+ #include "hu_stuff.h"
++#include "st_stuff.h"
++#include "am_map.h"
+ 
+ #include "g_game.h"
+ 
+@@ -223,6 +225,7 @@ static void M_ReadThis2(int choice);
+ static void M_QuitDOOM(int choice);
+ 
+ static void M_ChangeMessages(int choice);
++static void M_OpenCheats(int choice);
+ static void M_ChangeSensitivity(int choice);
+ static void M_SfxVol(int choice);
+ static void M_MusicVol(int choice);
+@@ -401,6 +404,7 @@ enum
+     option_empty2,
+ #endif
+     soundvol,
++    cheats,
+     opt_end
+ } options_e;
+ 
+@@ -420,7 +424,8 @@ static const menuitem_t OptionsMenu[]=
+     {2,VPATCH_NAME(M_MSENS),'m',	M_ChangeSensitivity},
+     {-1,VPATCH_NAME_INVALID,'\0',0},
+ #endif
+-    {1,VPATCH_NAME(M_SVOL),'s',	M_Sound}
++    {1,VPATCH_NAME(M_SVOL),'s',	M_Sound},
++    {1,VPATCH_NAME_INVALID,'c', M_OpenCheats}
+ };
+ 
+ menu_t  OptionsDef =
+@@ -545,15 +550,24 @@ enum
+     sfx_empty1,
+     music_vol,
+     sfx_empty2,
++    sound_mute,
+     sound_end
+ } sound_e;
+ 
++extern int presto_sound_muted;
++static void M_ToggleMute(int choice)
++{
++    (void)choice;
++    presto_sound_muted = !presto_sound_muted;
++}
++
+ static const menuitem_t SoundMenu[]=
+ {
+     {2,VPATCH_NAME(M_SFXVOL), 's', M_SfxVol},
+     {-1,VPATCH_NAME_INVALID,'\0',0,},
+     {2,VPATCH_NAME(M_MUSVOL), 'm', M_MusicVol},
+     {-1,VPATCH_NAME_INVALID,'\0',0,},
++    {1,VPATCH_NAME_INVALID,'u', M_ToggleMute},
+ };
+ 
+ menu_t  SoundDef =
+@@ -1035,10 +1049,10 @@ void M_DrawSound(void)
+     V_DrawPatchDirect (60, 38, VPATCH_HANDLE(VPATCH_NAME(M_SVOL)));
+ 
+     M_DrawThermo(SoundDef.x,SoundDef.y+LINEHEIGHT*(sfx_vol+1),
+-		 16,sfxVolume);
++		 11,sfxVolume);
+ 
+     M_DrawThermo(SoundDef.x,SoundDef.y+LINEHEIGHT*(music_vol+1),
+-		 16,musicVolume);
++		 11,musicVolume);
+ }
+ 
+ void M_Sound(int choice)
+@@ -1055,12 +1069,12 @@ void M_SfxVol(int choice)
+ 	    sfxVolume--;
+ 	break;
+       case 1:
+-	if (sfxVolume < 15)
++	if (sfxVolume < 10)
+ 	    sfxVolume++;
+ 	break;
+     }
+ 	
+-    S_SetSfxVolume(sfxVolume * 8);
++    S_SetSfxVolume(sfxVolume * 12);
+ }
+ 
+ void M_MusicVol(int choice)
+@@ -1072,12 +1086,12 @@ void M_MusicVol(int choice)
+ 	    musicVolume--;
+ 	break;
+       case 1:
+-	if (musicVolume < 15)
++	if (musicVolume < 10)
+ 	    musicVolume++;
+ 	break;
+     }
+ 	
+-    S_SetMusicVolume(musicVolume * 8);
++    S_SetMusicVolume(musicVolume * 12);
+ }
+ 
+ 
+@@ -1195,6 +1209,16 @@ static const char *detailNames[2] = {"M_GDHIGH","M_GDLOW"};
+ #endif
+ vpatchname_t msgNames[2] = {VPATCH_NAME(M_MSGOFF), VPATCH_NAME(M_MSGON)};
+ 
++extern void presto_label_row(uint16_t *, int, unsigned, unsigned, const char *, const uint16_t *);
++static unsigned M_MenuLabelHeight(void)
++{
++    static unsigned height;
++    if (!height) height = vpatch_height(resolve_vpatch_handle(VPATCH_HANDLE(VPATCH_NAME(M_SVOL))));
++    return height;
++}
++
++#include "cheats.inc"
++
+ void M_DrawOptions(void)
+ {
+     V_DrawPatchDirect(108, 15, VPATCH_HANDLE(VPATCH_NAME(M_OPTTTL)));
+@@ -1203,7 +1227,7 @@ void M_DrawOptions(void)
+     V_DrawPatchDirect(OptionsDef.x + 175, OptionsDef.y + LINEHEIGHT * detail,
+ 		      W_CacheLumpName(DEH_String(detailNames[detailLevel]),
+ 			              PU_CACHE));
+-#else
++#elif USE_PICO_NET
+     // "Game" for Network
+     V_DrawPatchDirect(OptionsDef.x + 105, OptionsDef.y + LINEHEIGHT * networkgame,
+                       VPATCH_HANDLE(VPATCH_NAME(M_GAME)));
+@@ -2205,6 +2229,13 @@ boolean M_Responder (event_t* ev)
+ 	return false;
+     }
+ 
++    if (currentMenu == &CheatsDef && (itemOn == CheatWarp || itemOn == CheatMusic)
++        && (key == key_menu_left || key == key_menu_right)) {
++        int *target = itemOn == CheatWarp ? &warp_map : &music_track;
++        *target = 1 + (*target + (key == key_menu_left ? 7 : 9)) % 9;
++        return true;
++    }
++
+     // Keys usable within menu
+ 
+     if (key == key_menu_down)
+@@ -2494,7 +2525,7 @@ void M_Drawer (void)
+     }
+ #endif
+     if (x >= 0)
+-        V_DrawPatchDirect(x + SKULLXOFF, currentMenu->y - 5 + itemOn*LINEHEIGHT,
++        V_DrawPatchDirect(x + SKULLXOFF, currentMenu->y - 5 + (itemOn - (currentMenu == &CheatsDef ? M_FirstCheat() : 0))*LINEHEIGHT,
+                              VPATCH_HANDLE(skullName[whichSkull]));
+     #endif
+ }
+diff --git a/src/doom/p_saveg.c b/src/doom/p_saveg.c
+index 97d8a6c..3faca77 100644
+--- a/src/doom/p_saveg.c
++++ b/src/doom/p_saveg.c
+@@ -2644,24 +2644,21 @@ void P_UnArchiveSpecials (void)
+ #include "hardware/timer.h"
+ #include "picodoom.h"
+ 
++extern const uint8_t __flash_binary_end[];
++
+ const uint8_t *get_end_of_flash(void) {
+-    static const uint8_t *end_of_flash;
+-    if (!end_of_flash) {
+-        // look for end of flash by repeated data
+-        for(end_of_flash = (const uint8_t *)XIP_BASE + 2 * 1024*1024; end_of_flash < (const uint8_t *)XIP_BASE + 16 * 1024 * 1024; end_of_flash += 2 * 1024 * 1024) {
+-            if (!memcmp(end_of_flash, (const uint8_t *)XIP_BASE, 512)) {
+-                break;
+-            }
+-        }
+-//        printf("FLASH SPACE %p -> %p\n", whd_map_base + whdheader->size, end_of_flash);
+-    }
+-    return end_of_flash;
++    return (const uint8_t *)(XIP_BASE + PICO_FLASH_SIZE_BYTES);
++}
++
++// Saves erase whole sectors. Keep all linked code and data below this boundary.
++static const uint8_t *first_save_sector(void) {
++    return (const uint8_t *)(((uintptr_t)__flash_binary_end + 4095u) & ~(uintptr_t)4095u);
+ }
+ 
+ void P_SaveGameGetExistingFlashSlotAddresses(flash_slot_info_t *slots, int count) {
+     const uint8_t *index = get_end_of_flash() - 4;
+     int i;
+-    const uint8_t *limit = whd_map_base + whdheader->size;
++    const uint8_t *limit = first_save_sector();
+     for(i=0;i<count;i++) {
+         bool ok = false;
+         if (index[0] == 0x53 && index[1] >= i && index[1] < count) {
+@@ -2757,10 +2754,10 @@ boolean __noinline P_SaveGameWriteFlashSlot(int slot, const uint8_t *buffer, uin
+             last_slot = i;
+         }
+     }
+-    const uint8_t *limit = whd_map_base + whdheader->size;
++    const uint8_t *limit = first_save_sector();
+     int freespace = (get_end_of_flash() - limit) - used;
+ //    printf("SPACE %d, required %d\n", freespace, size + SLOT_OVERHEAD);
+-    if (freespace < size + SLOT_OVERHEAD) {
++    if (freespace < SLOT_OVERHEAD || size > (unsigned)(freespace - SLOT_OVERHEAD)) {
+         return false;
+     }
+     pd_start_save_pause();
+diff --git a/src/doom/p_setup.c b/src/doom/p_setup.c
+index 570795e..4b7295b 100644
+--- a/src/doom/p_setup.c
++++ b/src/doom/p_setup.c
+@@ -544,6 +544,8 @@ void P_LoadThings (int lump)
+ // P_LoadLineDefs
+ // Also counts secret lines for intermissions.
+ //
++extern void presto_map_loaded(const uint32_t *bitmap);
++
+ void P_LoadLineDefs (int lump)
+ {
+     should_be_const byte*		data;
+@@ -577,6 +579,7 @@ void P_LoadLineDefs (int lump)
+     line_sector_check_bitmap = Z_Malloc(bitmap_size, PU_LEVEL,0);
+     assert(numlines >= numsectors); // would seem to make sense
+     line_mapped_bitmap = Z_Malloc(bitmap_size, PU_LEVEL,0);
++    presto_map_loaded(line_mapped_bitmap);
+     memset(line_mapped_bitmap, 0, bitmap_size);
+     line_special_cleared_bitmap = Z_Malloc(bitmap_size, PU_LEVEL,0);
+     memset(line_special_cleared_bitmap, 0, bitmap_size);
+diff --git a/src/doom/r_main.c b/src/doom/r_main.c
+index 9709859..3db7cf2 100644
+--- a/src/doom/r_main.c
++++ b/src/doom/r_main.c
+@@ -28,6 +28,8 @@
+ 
+ 
+ #include "doomdef.h"
++#include "doomstat.h"
++#include "i_timer.h"
+ #include "d_loop.h"
+ 
+ #include "m_bbox.h"
+@@ -1127,6 +1129,27 @@ R_PointInSubsector
+ //
+ // R_SetupFrame
+ //
++
++static struct {
++    mobj_t *actor;
++    fixed_t x, y, z;
++    angle_t angle;
++    int tic, episode, map;
++} previous;
++
++void R_SaveCamera(void) {
++    player_t *p = &players[displayplayer];
++    previous.actor = gamestate == GS_LEVEL ? p->mo : NULL;
++    if (!previous.actor) return;
++    previous.x = p->mo->xy.x;
++    previous.y = p->mo->xy.y;
++    previous.z = p->viewz;
++    previous.angle = mobj_full(p->mo)->angle;
++    previous.tic = leveltime;
++    previous.episode = gameepisode;
++    previous.map = gamemap;
++}
++
+ void R_SetupFrame(player_t *player) {
+     int i;
+ 
+@@ -1137,6 +1160,21 @@ void R_SetupFrame(player_t *player) {
+     extralight = player->extralight;
+ 
+     viewz = player->viewz;
++    if (previous.actor == player->mo && leveltime == previous.tic + 1
++        && previous.episode == gameepisode && previous.map == gamemap && !paused) {
++        int64_t dx = (int64_t)viewx - previous.x;
++        int64_t dy = (int64_t)viewy - previous.y;
++        int64_t dz = (int64_t)viewz - previous.z;
++        if (llabs(dx) <= 32 * FRACUNIT && llabs(dy) <= 32 * FRACUNIT
++            && llabs(dz) <= 32 * FRACUNIT) {
++            unsigned fraction = ((unsigned)I_GetTimeMS() % 1000 * TICRATE) % 1000;
++            int32_t turn = (int32_t)(mobj_full(player->mo)->angle - previous.angle);
++            viewx = previous.x + dx * fraction / 1000;
++            viewy = previous.y + dy * fraction / 1000;
++            viewz = previous.z + dz * fraction / 1000;
++            viewangle = previous.angle + (int64_t)turn * fraction / 1000 + viewangleoffset;
++        }
++    }
+ 
+     viewsin = finesine(viewangle >> ANGLETOFINESHIFT);
+     viewcos = finecosine(viewangle >> ANGLETOFINESHIFT);
+diff --git a/src/doom/r_main.h b/src/doom/r_main.h
+index f717edd..c5ae151 100644
+--- a/src/doom/r_main.h
++++ b/src/doom/r_main.h
+@@ -172,6 +172,8 @@ R_AddPointToBox
+ // REFRESH - the actual rendering functions.
+ //
+ 
++void R_SaveCamera(void);
++
+ // Called by G_Drawer.
+ void R_RenderPlayerView (player_t *player);
+ 
+diff --git a/src/doom/r_segs.c b/src/doom/r_segs.c
+index d6f21aa..989f2c1 100644
+--- a/src/doom/r_segs.c
++++ b/src/doom/r_segs.c
+@@ -30,6 +30,9 @@
+ #include "doomdef.h"
+ #include "doomstat.h"
+ 
++#include "demo_video.h"
++extern bool presto_crop_scene_columns;
++
+ #include "r_local.h"
+ #include "r_sky.h"
+ #if PICO_DOOM
+@@ -554,6 +557,7 @@ R_StoreWallRange
+ 
+     // mark the segment as visible for auto map
+     line_set_mapped(linedef);
++    if (presto_crop_scene_columns && demo_wall_outside_scene(start, stop)) return;
+ 
+     // calculate rw_distance for scale calculation
+ #if WHD_SUPER_TINY
+diff --git a/src/doom/r_things.c b/src/doom/r_things.c
+index 3f55fe9..fff4555 100644
+--- a/src/doom/r_things.c
++++ b/src/doom/r_things.c
+@@ -637,6 +637,10 @@ R_DrawVisSprite
+ //  if it might be visible.
+ //
+ void R_ProjectSprite(mobj_t *thing) {
++    // Between simulation tics the camera can trail its own actor past MINZ.
++    if (thing == viewplayer->mo)
++        return;
++
+     fixed_t tr_x;
+     fixed_t tr_y;
+ 
+diff --git a/src/doom/s_sound.c b/src/doom/s_sound.c
+index 0779a1d..fc4ab6e 100644
+--- a/src/doom/s_sound.c
++++ b/src/doom/s_sound.c
+@@ -90,11 +90,11 @@ static channel_t *channels;
+ // Maximum volume of a sound effect.
+ // Internal default is max out of 0-15.
+ 
+-int sfxVolume = 8;
++int sfxVolume = 5;
+ 
+ // Maximum volume of music.
+ 
+-int musicVolume = 8;
++int musicVolume = 1;
+ 
+ // Internal volume level, ranging from 0-127
+ 
+@@ -655,7 +655,11 @@ void S_SetMusicVolume(int volume)
+                 volume);
+     }
+ 
++#if PRESTO_PIEZO_GAIN
++    I_SetMusicVolume(120); // The hardware mixer applies the menu fader after limiting.
++#else
+     I_SetMusicVolume(volume);
++#endif
+ }
+ 
+ void S_SetSfxVolume(int volume)
+@@ -665,7 +669,11 @@ void S_SetSfxVolume(int volume)
+         I_Error("Attempt to set sfx volume at %d", volume);
+     }
+ 
++#if PRESTO_PIEZO_GAIN
++    snd_SfxVolume = 120; // Preserve positional attenuation before the output fader.
++#else
+     snd_SfxVolume = volume;
++#endif
+ }
+ 
+ //
+diff --git a/src/doom/st_stuff.c b/src/doom/st_stuff.c
+index 350c449..b8c0ae6 100644
+--- a/src/doom/st_stuff.c
++++ b/src/doom/st_stuff.c
+@@ -291,7 +291,7 @@ cheatseq_t cheat_ammonokey = CHEAT("idfa", 0);
+ cheatseq_t cheat_noclip = CHEAT("idspispopd", 0);
+ cheatseq_t cheat_commercial_noclip = CHEAT("idclip", 0);
+ #if USE_FPS
+-boolean show_fps;//=1;
++boolean show_fps = true;
+ #endif
+ 
+ cheatseq_t	cheat_powerup[7] =
+@@ -738,26 +738,18 @@ void ST_Ticker (void)
+ void ST_FpsDrawer(int fps) {
+ #if USE_FPS
+     if (show_fps) {
+-        static uint8_t ms[16];
+-        static uint8_t ms_index;
+-        static int total;
+-        static int last_time_ms;
+-        int time_ms = I_GetTimeMS();
+-        int delta_time_ms = time_ms - last_time_ms;
+-        last_time_ms = time_ms;
+-        if (delta_time_ms >=0 && delta_time_ms < 100) {
+-            total -= ms[ms_index];
+-            ms[ms_index] = delta_time_ms;
+-            total += ms[ms_index];
+-            ms_index = (ms_index + 1) & 0xf;
+-        }
+-        if (fps != -1) {
+-            st_fps = fps;
+-            STlib_updateNum(&w_fps, true);
+-        } else if (total > 160 && total < 8000) {
+-            st_fps = 16000 / total;
+-            STlib_updateNum(&w_fps, true);
++        static unsigned window_start;
++        static unsigned frames;
++        unsigned now = I_GetTimeMS();
++        if (!frames) window_start = now;
++        ++frames;
++        unsigned elapsed = now - window_start;
++        if (elapsed >= 1000) {
++            st_fps = ((frames - 1) * 1000 + elapsed / 2) / elapsed;
++            window_start = now;
++            frames = 1;
+         }
++        STlib_updateNum(&w_fps, true);
+     }
+ #endif
+ }
+@@ -1269,6 +1261,18 @@ void ST_Stop (void)
+     st_stopped = true;
+ }
+ 
++void ST_ToggleGodMode(player_t *plyr) {
++    plyr->cheats ^= CF_GODMODE;
++    if (plyr->cheats & CF_GODMODE) {
++        if (plyr->mo)
++            mobj_full(plyr->mo)->health = 100;
++
++        plyr->health = deh_god_mode_health;
++        plyr->message = DEH_String(STSTR_DQDON);
++    } else
++        plyr->message = DEH_String(STSTR_DQDOFF);
++}
++
+ // Respond to keyboard input events,
+ //  intercept cheats.
+ boolean
+@@ -1302,15 +1306,7 @@ ST_Responder (event_t* ev)
+         if (!netgame && gameskill != sk_nightmare) {
+             // 'dqd' cheat for toggleable god mode
+             if (cht_CheckCheat(&cheat_god, ev->data2)) {
+-                plyr->cheats ^= CF_GODMODE;
+-                if (plyr->cheats & CF_GODMODE) {
+-                    if (plyr->mo)
+-                        mobj_full(plyr->mo)->health = 100;
+-
+-                    plyr->health = deh_god_mode_health;
+-                    plyr->message = DEH_String(STSTR_DQDON);
+-                } else
+-                    plyr->message = DEH_String(STSTR_DQDOFF);
++                ST_ToggleGodMode(plyr);
+             }
+                 // 'fa' cheat for killer fucking arsenal
+             else if (cht_CheckCheat(&cheat_ammonokey, ev->data2)) {
+diff --git a/src/doom/st_stuff.h b/src/doom/st_stuff.h
+index d293651..5c53f39 100644
+--- a/src/doom/st_stuff.h
++++ b/src/doom/st_stuff.h
+@@ -24,6 +24,7 @@
+ 
+ #include "doomtype.h"
+ #include "d_event.h"
++#include "d_player.h"
+ #include "m_cheat.h"
+ 
+ // Size of statusbar.
+@@ -47,6 +48,7 @@ void ST_Ticker (void);
+ void ST_Drawer (boolean fullscreen, boolean refresh);
+ 
+ void ST_FpsDrawer(int fps);
++void ST_ToggleGodMode(player_t *player);
+ 
+ // Called when the console player is spawned on each level.
+ void ST_Start (void);
+diff --git a/src/i_main.c b/src/i_main.c
+index 13fe30a..3b9104d 100644
+--- a/src/i_main.c
++++ b/src/i_main.c
+@@ -50,44 +50,18 @@
+ //
+ 
+ void D_DoomMain (void);
+-
+-#if PICO_ON_DEVICE
+-#include "pico/binary_info.h"
+-bi_decl(bi_3pins_with_names(PICO_AUDIO_I2S_DATA_PIN, "I2S DIN", PICO_AUDIO_I2S_CLOCK_PIN_BASE, "I2S BCK", PICO_AUDIO_I2S_CLOCK_PIN_BASE+1, "I2S LRCK"));
+-#endif
++extern void presto_panel_init(void);
++extern void presto_boot_stage(unsigned stage);
+ 
+ int main(int argc, char **argv)
+ {
++    presto_boot_stage(0);
++    presto_panel_init();
+     // save arguments
+ #if !NO_USE_ARGS
+     myargc = argc;
+     myargv = argv;
+ #endif
+-#if PICO_ON_DEVICE
+-#if PICO_RP2350
+-    uint clkdiv = 3;
+-    uint rxdelay = 2;
+-    hw_write_masked(
+-            &qmi_hw->m[0].timing,
+-            ((clkdiv << QMI_M0_TIMING_CLKDIV_LSB) & QMI_M0_TIMING_CLKDIV_BITS) |
+-            ((rxdelay << QMI_M0_TIMING_RXDELAY_LSB) & QMI_M0_TIMING_RXDELAY_BITS),
+-            QMI_M0_TIMING_CLKDIV_BITS | QMI_M0_TIMING_RXDELAY_BITS
+-    );
+-#endif
+-    vreg_set_voltage(VREG_VOLTAGE_1_30);
+-    busy_wait_us(1000);
+-    // todo pause? is this the cause of the cold start issue?
+-    set_sys_clock_khz(270000, true);
+-#if !USE_PICO_NET
+-    // debug ?
+-//    gpio_debug_pins_init();
+-#endif
+-#ifdef PICO_SMPS_MODE_PIN
+-    gpio_init(PICO_SMPS_MODE_PIN);
+-    gpio_set_dir(PICO_SMPS_MODE_PIN, GPIO_OUT);
+-    gpio_put(PICO_SMPS_MODE_PIN, 1);
+-#endif
+-#endif
+ #if LIB_PICO_STDIO
+     stdio_init_all();
+ #endif
+diff --git a/src/m_controls.c b/src/m_controls.c
+index 176585f..7392e37 100644
+--- a/src/m_controls.c
++++ b/src/m_controls.c
+@@ -130,7 +130,7 @@ key_type_t key_weapon6 = '6';
+ key_type_t key_weapon7 = '7';
+ key_type_t key_weapon8 = '8';
+ key_type_t key_prevweapon = 0;
+-key_type_t key_nextweapon = 0;
++key_type_t key_nextweapon = ']';
+ 
+ // Map control keys:
+ 
+diff --git a/src/pd_render.cpp b/src/pd_render.cpp
+index 3192d65..d41767b 100644
+--- a/src/pd_render.cpp
++++ b/src/pd_render.cpp
+@@ -1,3 +1,5 @@
++extern "C" void presto_trace_phase(unsigned phase);
++extern "C" void presto_present(bool compose_menu, bool intermission, bool allow_worker);
+ /*
+  * Copyright (c) 20222 Graham Sanderson
+  *
+@@ -8,6 +10,7 @@
+ // chicanery we'll need from the final version
+ 
+ #include "picodoom.h"
++#include "demo_video.h"
+ #include "pico/sem.h"
+ #include "hardware/gpio.h"
+ #include "pico/divider.h"
+@@ -762,7 +765,14 @@ static void push_down_x(int x, int new_index) {
+ #endif
+ }
+ 
++extern "C" { bool presto_crop_scene_columns; }
++static inline bool outside_scene(int x) {
++    return presto_crop_scene_columns && (unsigned)(x - demo_scene_left) >= demo_scene_width;
++}
++
+ void pd_begin_frame() {
++    presto_crop_scene_columns = !PRESTO_FRAME_REFERENCE && gamestate == GS_LEVEL && gamestate == wipegamestate
++        && !wipestate && !pre_wipe_state && !advancedemo && !automapactive && !inhelpscreens;
+     DEBUG_PINS_SET(start_end, 1);
+     if (gamestate == GS_LEVEL) {
+ //        render_frame_index ^= 1;
+@@ -848,6 +858,7 @@ void pd_add_span() {
+ #define FORCE_ISCALE 1
+ 
+ void pd_add_column(pd_column_type type) {
++    if (outside_scene(dc_x)) return;
+     // --- VALIDATION AND CLAMPING
+     int count = dc_yh - dc_yl;
+     if (count < 0)
+@@ -955,6 +966,7 @@ void pd_add_column(pd_column_type type) {
+ }
+ 
+ void pd_add_masked_columns(uint8_t *ys, int seg_count) {
++    if (outside_scene(dc_x)) return;
+     // --- VALIDATION AND CLAMPING
+     fixed_t iscale;
+ #if FORCE_ISCALE
+@@ -1090,6 +1102,7 @@ static int lightlevel(int visplane) {
+ }
+ 
+ void pd_add_plane_column(int x, int yl, int yh, fixed_t scale, int floor, int fd_num) {
++    if (outside_scene(x)) return;
+     int rc_index = alloc_pd_column(x);
+     if (rc_index < 0) return;
+     int iscale = hw_divider_u32_quotient_inlined(0xffffffff, pd_scale);
+@@ -2793,7 +2806,9 @@ void pd_end_frame(int wipe_start) {
+     }
+ #endif
+     sem_release(&core0_done);
++    presto_trace_phase(4);
+     sem_acquire_blocking(&core1_done);
++    presto_trace_phase(5);
+     draw_fuzz_columns();
+     DEBUG_PINS_CLR(full_render, 1);
+     NetUpdate();
+@@ -2811,8 +2826,12 @@ void pd_end_frame(int wipe_start) {
+ //                if (!gametic)
+ //                    break;
+                 if (!wipestate) {
+-                    if (automapactive)
++                    if (automapactive) {
+                         AM_Drawer();
++                    } else {
++                        for (unsigned y = 0; y < MAIN_VIEWHEIGHT; ++y)
++                            demo_square_scene_row(render_frame_buffer + y * SCREENWIDTH);
++                    }
+                     // goes into overlay set above
+                     ST_Drawer(false, !pre_wipe_state);
+                     sub_gamestate = 0;
+@@ -2936,13 +2955,15 @@ void pd_end_frame(int wipe_start) {
+         F_CastDrawer(); // just draw the text
+     }
+ #endif
+-    M_Drawer();
+-
+     if (render_menu_etc_to_fb) {
+         // render menu/hu to framebuffer
+         V_RestoreBuffer();
+         V_DrawPatchList(vpatchlists->framebuffer);
+     }
++    // Help pages have their own fullscreen artwork and cursor coordinates.
++    bool compose_menu = menuactive && !inhelpscreens;
++    if (compose_menu) V_BeginPatchList(vpatchlists->framebuffer);
++    M_Drawer();
+     if (pre_wipe_state == PRE_WIPE_EXTRA_FRAME_NEEDED) {
+         pre_wipe_state = PRE_WIPE_EXTRA_FRAME_DONE;
+     }
+@@ -2959,12 +2980,41 @@ void pd_end_frame(int wipe_start) {
+     printf("GS %d vt %d fi %d\n", gamestate, next_video_type, next_frame_index);
+ #endif
+     sem_release(&render_frame_ready);
++    presto_trace_phase(6);
++    presto_present(compose_menu, gamestate == GS_INTERMISSION && !inhelpscreens, true);
+     DEBUG_PINS_CLR(start_end, 2);
+ }
+ 
++// Submitted only after the renderer joins core 1. The semaphores publish
++// the immutable inputs and fence the panel writes before the next frame.
++static struct {
++    unsigned count;
++    uint16_t *panel;
++    const uint8_t *frame;
++    const uint16_t *palette;
++} present_rows;
++
++extern "C" void presto_submit_rows(unsigned count, uint16_t *panel,
++                                  const uint8_t *frame, const uint16_t *palette) {
++    present_rows = {count, panel, frame, palette};
++    sem_release(&core1_wake);
++}
++
++extern "C" void presto_join_rows() {
++    sem_acquire_blocking(&core1_done);
++}
++
+ void pd_core1_loop() {
+ #if PICO_ON_DEVICE
+     sem_acquire_blocking(&core1_wake);
++    if (present_rows.count) {
++        for (unsigned y = 0; y < present_rows.count; ++y)
++            demo_present_indexed_row(present_rows.panel, y,
++                present_rows.frame + y * SCREENWIDTH, present_rows.palette);
++        present_rows.count = 0;
++        sem_release(&core1_done);
++        return;
++    }
+ #if USE_CORE1_FOR_FLATS
+     while (!sem_acquire_timeout_ms(&core1_do_flats, 1)) {
+         SafeUpdateSound();
+@@ -3004,6 +3054,8 @@ void pd_start_save_pause(void) {
+     }
+     next_video_type = VIDEO_TYPE_SAVING;
+     sem_release(&render_frame_ready);
++    presto_trace_phase(6);
++    presto_present(false, false, false);
+     // need to be sure we've picked up the change
+     while (!sem_available(&display_frame_freed)) {
+         I_UpdateSound();
+@@ -3014,6 +3066,8 @@ void pd_start_save_pause(void) {
+ void pd_end_save_pause(void) {
+     next_video_type = old_video_type;
+     sem_release(&render_frame_ready);
++    presto_trace_phase(6);
++    presto_present(false, false, false);
+     I_PicoSoundFade(true);
+     while (I_PicoSoundFading()) {
+         I_UpdateSound();
+diff --git a/src/pico/CMakeLists.txt b/src/pico/CMakeLists.txt
+index 4c470b0..489ed30 100644
+--- a/src/pico/CMakeLists.txt
++++ b/src/pico/CMakeLists.txt
+@@ -3,7 +3,6 @@ target_sources(common_pico INTERFACE
+         ${CMAKE_CURRENT_LIST_DIR}/i_glob.c
+         ${CMAKE_CURRENT_LIST_DIR}/i_input.c
+         ${CMAKE_CURRENT_LIST_DIR}/i_system.c
+-        ${CMAKE_CURRENT_LIST_DIR}/piconet.c
+         ${CMAKE_CURRENT_LIST_DIR}/i_timer.c
+         ${CMAKE_CURRENT_LIST_DIR}/i_video.c
+         ${CMAKE_CURRENT_LIST_DIR}/stubs.c
+@@ -34,7 +33,6 @@ target_compile_definitions(common_pico INTERFACE
+         NO_USE_MOUSE=1
+         PICO_AUDIO_I2S_PIO=1
+         PICO_AUDIO_I2S_DMA_IRQ=1
+-        PICO_USE_SW_SPIN_LOCKS=0
+         PICO_USE_STACK_GUARDS=0 # todo we can actually use these sensibly, but right now we do overflow!
+ )
+ 
+diff --git a/src/pico/i_input.c b/src/pico/i_input.c
+index 1ac1e1f..f09ef55 100644
+--- a/src/pico/i_input.c
++++ b/src/pico/i_input.c
+@@ -511,7 +511,21 @@ static void pico_quit(void) {
+ }
+ #endif
+ 
++extern boolean menuactive;
++extern int messageToPrint;
++extern void presto_pad_init(void);
++extern void presto_pad_poll(int menu, int prompt);
++
++void presto_post_key(int key, int down) {
++    event_t event = {0};
++    event.type = down ? ev_keydown : ev_keyup;
++    event.data1 = key;
++    if (down && key >= 32 && key < 127) event.data2 = event.data3 = key;
++    D_PostEvent(&event);
++}
++
+ void I_InputInit(void) {
++    presto_pad_init();
+ #if PICO_NO_HARDWARE
+     platform_key_down = pico_key_down;
+     platform_key_up = pico_key_up;
+@@ -530,6 +544,7 @@ void I_GetEvent() {
+ }
+ 
+ void I_GetEventTimeout(int key_timeout) {
++    presto_pad_poll(menuactive, messageToPrint);
+ #if PICO_ON_DEVICE && !NO_USE_UART
+     if (uart_is_readable(uart_default)) {
+         char c = uart_getc(uart_default);
+diff --git a/src/pico/i_picosound.c b/src/pico/i_picosound.c
+index 5b00701..b685f9d 100644
+--- a/src/pico/i_picosound.c
++++ b/src/pico/i_picosound.c
+@@ -32,7 +32,16 @@
+ 
+ #include "doomtype.h"
+ #include "i_picosound.h"
+-#include "pico/audio_i2s.h"
++#include "pico/audio.h"
++#if PRESTO_PIEZO_GAIN
++#include <stdlib.h>
++#include "piezo_mix.h"
++extern int musicVolume, sfxVolume;
++static int32_t mono_effects[512];
++static int music_gain, effects_gain;
++#endif
++extern void presto_speaker_init(audio_buffer_pool_t *, unsigned);
++extern void presto_speaker_queue(audio_buffer_t *);
+ #include "pico/binary_info.h"
+ #include "hardware/gpio.h"
+ 
+@@ -329,12 +338,12 @@ static boolean I_Pico_SoundIsPlaying(int channel)
+ 
+ static void I_Pico_UpdateSound(void)
+ {
+-    if (!sound_initialized) return;
++    if (!sound_initialized || get_core_num() != 0) return;
+ 
+     // todo note this is called from D_Main around the game loop, which is fast enough now but may not be.
+     //  we can either poll more frequently, or use IRQ but then we have to be careful with threading (both OPL and channels)
+     // todo hopefully at least we can run the AI fast enough.
+-    audio_buffer_t *buffer = take_audio_buffer(producer_pool, false);
++    audio_buffer_t *buffer = get_free_audio_buffer(producer_pool, false);
+     if (buffer) {
+         if (music_generator) {
+             // todo think about volume; this already has a (<< 3) in it
+@@ -342,6 +351,10 @@ static void I_Pico_UpdateSound(void)
+         } else {
+             memset(buffer->buffer->bytes, 0, buffer->buffer->size);
+         }
++#if PRESTO_PIEZO_GAIN
++        assert(buffer->max_sample_count <= 512);
++        memset(mono_effects, 0, buffer->max_sample_count * sizeof(*mono_effects));
++#endif
+         for(int ch=0; ch < NUM_SOUND_CHANNELS; ch++) {
+             if (is_channel_playing(ch)) {
+                 channel_t *channel = &channels[ch];
+@@ -364,8 +377,12 @@ static void I_Pico_UpdateSound(void)
+                     //  of the world anyway, we could do this across all channels at once)
+                     sample = (beta256 * sample + alpha256 * channel->decompressed[channel->offset >> 16]) / 256;
+ #endif
++#if PRESTO_PIEZO_GAIN
++                    mono_effects[s] += sample * (voll + volr) / 2;
++#else
+                     *samples++ += sample * voll;
+                     *samples++ += sample * volr;
++#endif
+                     channel->offset += channel->step;
+                     if (channel->offset >= offset_end) {
+                         channel->offset -= offset_end;
+@@ -379,6 +396,26 @@ static void I_Pico_UpdateSound(void)
+                 }
+             }
+         }
++#if PRESTO_PIEZO_GAIN
++        int16_t *pcm = (int16_t *)buffer->buffer->bytes;
++        int music_peak = 0, effects_peak = 0;
++        for (unsigned i = 0; i < buffer->max_sample_count; ++i) {
++            // The OPL renderer duplicates its mono output into both channels.
++            int m = abs((int)pcm[2*i]);
++            int e = abs(mono_effects[i]);
++            if (m > music_peak) music_peak = m;
++            if (e > effects_peak) effects_peak = e;
++        }
++        music_gain = piezo_block_gain(music_peak, music_gain);
++        effects_gain = piezo_block_gain(effects_peak, effects_gain);
++        int mg = piezo_fader(music_gain, musicVolume);
++        int eg = piezo_fader(effects_gain, sfxVolume);
++        piezo_use_headroom(music_peak, effects_peak, &mg, &eg);
++        for (unsigned i = 0; i < buffer->max_sample_count; ++i) {
++            int16_t v = piezo_mix_sample(pcm[2*i], mono_effects[i], mg, eg);
++            pcm[2*i] = pcm[2*i+1] = v;
++        }
++#endif
+         buffer->sample_count = buffer->max_sample_count;
+         if (fade_state == FS_SILENT) {
+             memset(buffer->buffer->bytes, 0, buffer->buffer->size);
+@@ -402,7 +439,7 @@ static void I_Pico_UpdateSound(void)
+                 }
+             }
+         }
+-        give_audio_buffer(producer_pool, buffer);
++        presto_speaker_queue(buffer);
+     }
+ }
+ 
+@@ -420,33 +457,8 @@ static boolean I_Pico_InitSound(boolean _use_sfx_prefix)
+     int i;
+     use_sfx_prefix = _use_sfx_prefix;
+ 
+-    // todo this will likely need adjustment - maybe with IRQs/double buffer & pull from audio we can make it quite small
+-    producer_pool = audio_new_producer_pool(&producer_format, 2, 1024); // todo correct size
+-
+-    struct audio_i2s_config config = {
+-            .data_pin = PICO_AUDIO_I2S_DATA_PIN,
+-            .clock_pin_base = PICO_AUDIO_I2S_CLOCK_PIN_BASE,
+-            .dma_channel = 6,
+-            .pio_sm = 0,
+-    };
+-
+-    const struct audio_format *output_format;
+-    output_format = audio_i2s_setup(&audio_format, &config);
+-    if (!output_format) {
+-        panic("PicoAudio: Unable to open audio device.\n");
+-    }
+-
+-#if INCREASE_I2S_DRIVE_STRENGTH
+-    bi_decl(bi_program_feature("12mA I2S"));
+-    gpio_set_drive_strength(PICO_AUDIO_I2S_DATA_PIN, GPIO_DRIVE_STRENGTH_12MA);
+-    gpio_set_drive_strength(PICO_AUDIO_I2S_CLOCK_PIN_BASE, GPIO_DRIVE_STRENGTH_12MA);
+-    gpio_set_drive_strength(PICO_AUDIO_I2S_CLOCK_PIN_BASE+1, GPIO_DRIVE_STRENGTH_12MA);
+-#endif
+-    // we want to pass thr
+-    bool ok = audio_i2s_connect_extra(producer_pool, false, 0, 0, NULL);
+-    assert(ok);
+-    audio_i2s_set_enabled(true);
+-
++    producer_pool = audio_new_producer_pool(&producer_format, 3, 512);
++    presto_speaker_init(producer_pool, PICO_SOUND_SAMPLE_FREQ);
+     sound_initialized = true;
+     return true;
+ }
+diff --git a/src/pico/i_timer.c b/src/pico/i_timer.c
+index e22699f..6e06b01 100644
+--- a/src/pico/i_timer.c
++++ b/src/pico/i_timer.c
+@@ -29,7 +29,7 @@
+ 
+ int  I_GetTime (void)
+ {
+-    return TICRATE * (uint32_t)(time_us_64() / 1000);
++    return (int)((time_us_64() * TICRATE) / 1000000u);
+ }
+ 
+ //
+diff --git a/src/pico/i_video.c b/src/pico/i_video.c
+index 15bb9d7..d024e90 100644
+--- a/src/pico/i_video.c
++++ b/src/pico/i_video.c
+@@ -52,6 +52,7 @@
+ #include "picodoom.h"
+ #include "video_doom.pio.h"
+ #include "image_decoder.h"
++#include "packed_row.h"
+ #if PICO_ON_DEVICE
+ #include "hardware/dma.h"
+ #include "hardware/structs/xip_ctrl.h"
+@@ -91,7 +92,7 @@ static uint16_t ega_colors[] = {
+ 
+ // todo temproarly turned this off because it causes a seeming bug in scanvideo (perhaps only with the new callback stuff) where the last repeated scanline of a pixel line is freed while shown
+ //  note it may just be that this happens anyway, but usually we are writing slower than the beam?
+-#define USE_INTERP PICO_ON_DEVICE
++#define USE_INTERP 0
+ #if USE_INTERP
+ #include "hardware/interp.h"
+ #endif
+@@ -748,84 +749,7 @@ static inline uint draw_vpatch(uint16_t *dest, patch_t *patch, vpatchlist_t *vp,
+         assert(sp < NUM_SHARED_PALETTES);
+         switch (vpatch_type(patch)) {
+             case vp4_solid: {
+-#if PICO_ON_DEVICE
+-                if (patch == stbar) {
+-                    static const uint8_t *cached_data;
+-#if PICO_RP2040
+-                    static uint32_t __scratch_x("data_cache") data_cache[41];
+-#else
+-                    // short of scratch space on RP2350 for some reason, so lets put this in main RAM
+-                    static uint32_t data_cache[41];
+-#endif
+-                    int i = 0;
+-                    uint32_t *d = (uint32_t *) dest;
+-#define DMA_CHANNEL 11
+-                    if (cached_data == data) {
+-                        const uint8_t *source = (const uint8_t *) data_cache;
+-                        // we need to correct for the misalignment of data, because the XIP copy ignores the low 2 bits...
+-                        // the raw bitmap data is always misaligned by 3 (the size of the header in the case of stbar)
+-                        source += 3;
+-                        for (; source < (const uint8_t *) dma_hw->ch[DMA_CHANNEL].al1_write_addr; source++) {
+-                            uint32_t val = pal16[source[0] & 0xf];
+-                            val |= (pal16[source[0] >> 4]) << 16;
+-                            *d++ = val;
+-                        }
+-                        source -= 3;
+-                        i = (source - (const uint8_t *) data_cache);
+-                    }
+-                    if (true) {
+-                        //                        once = true;
+-                        xip_ctrl_hw->stream_ctr = 0;
+-                        // workaround yucky bug
+-#if !PICO_RP2350
+-                        (void) *(io_rw_32 *) XIP_NOCACHE_NOALLOC_BASE;
+-                        xip_ctrl_hw->stream_fifo;
+-#endif
+-                        dma_channel_abort(DMA_CHANNEL);
+-                        dma_channel_config c = dma_channel_get_default_config(DMA_CHANNEL);
+-                        channel_config_set_read_increment(&c, false);
+-                        channel_config_set_write_increment(&c, true);
+-                        channel_config_set_dreq(&c, DREQ_XIP_STREAM);
+-#if !PICO_RP2350
+-                        dma_channel_set_read_addr(DMA_CHANNEL, (void *) XIP_AUX_BASE, false);
+-#else
+-                        dma_channel_set_read_addr(DMA_CHANNEL, &xip_ctrl_hw->stream_fifo, false);
+-#endif
+-                        dma_channel_set_config(DMA_CHANNEL, &c, false);
+-                        cached_data = data + SCREENWIDTH / 2;
+-                        xip_ctrl_hw->stream_addr = (uintptr_t) cached_data;
+-                        xip_ctrl_hw->stream_ctr = 41;
+-                        __compiler_memory_barrier();
+-                        dma_channel_transfer_to_buffer_now(DMA_CHANNEL, data_cache, 41);
+-                    }
+-                    for (; i < SCREENWIDTH / 2; i++) {
+-                        uint32_t val = pal16[data[i] & 0xf];
+-                        val |= (pal16[data[i] >> 4]) << 16;
+-                        *d++ = val;
+-                    }
+-                    data += SCREENWIDTH / 2;
+-                    break; // early break from switch
+-                }
+-#endif
+-                if (((uintptr_t)dest)&3) {
+-                    uint16_t *p = dest;
+-                    for (int i = 0; i < w / 2; i++) {
+-                        uint v = *data++;
+-                        p[0] = pal16[v & 0xf];
+-                        p[1] = pal16[v >> 4];
+-                        p += 2;
+-                    }
+-                } else {
+-                    uint32_t *wide = (uint32_t *) dest;
+-                    for (int i = 0; i < w / 2; i++) {
+-                        uint v = *data++;
+-                        wide[i] = pal16[v & 0xf] | (pal16[v >> 4] << 16);
+-                    }
+-                }
+-                if (w & 1) {
+-                    uint v = *data++;
+-                    dest[w-1] = pal16[v & 0xf];
+-                }
++                data = decode_solid_row(dest, data, w, pal16);
+                 break;
+             }
+             case vp4_alpha: {
+@@ -890,7 +814,7 @@ void __noinline new_frame_init_overlays_palette_and_wipe() {
+                         g = gammatable[usegamma-1][g];
+                         b = gammatable[usegamma-1][b];
+                     }
+-                    palette[i] = PICO_SCANVIDEO_PIXEL_FROM_RGB8(r, g, b);
++                    palette[i] = __builtin_bswap16(((r & 0xf8) << 8) | ((g & 0xfc) << 3) | (b >> 3));
+                 }
+             } else {
+                 int mul, r0, g0, b0;
+@@ -912,7 +836,7 @@ void __noinline new_frame_init_overlays_palette_and_wipe() {
+                     r += ((r0 - r) * mul) >> 16;
+                     g += ((g0 - g) * mul) >> 16;
+                     b += ((b0 - b) * mul) >> 16;
+-                    palette[i] = PICO_SCANVIDEO_PIXEL_FROM_RGB8(r, g, b);
++                    palette[i] = __builtin_bswap16(((r & 0xf8) << 8) | ((g & 0xfc) << 3) | (b >> 3));
+                 }
+             }
+             next_pal = -1;
+@@ -980,139 +904,117 @@ void __no_inline_not_in_flash_func(new_frame_stuff)() {
+     }
+ }
+ 
+-void __scratch_x("scanlines") fill_scanlines() {
+-#if SUPPORT_TEXT
+-    struct scanvideo_scanline_buffer *buffer = scanvideo_begin_scanline_generation_linked(display_video_type == VIDEO_TYPE_TEXT ? 2 : 1, false);
+-#else
+-    struct scanvideo_scanline_buffer *buffer = scanvideo_begin_scanline_generation(false);
+-#endif
+-#if USE_INTERP
+-    need_save = interp_in_use;
+-    interp_updated = 0;
+-#endif
++extern void presto_panel_row(unsigned y, const uint16_t *pixels, bool has_status_bar);
++
++#include "demo_video.h"
++extern uint16_t *presto_panel_pixels(void);
++extern void M_CheatLabelsRow(uint16_t *, int, const uint16_t *);
++extern void presto_frame_done(void);
++extern void I_UpdateSound(void);
++
++// Unpack menu rows in order, including rows discarded by downsampling.
++static void presto_menu_row(uint16_t *line, unsigned y, uint16_t *offsets) {
++    vpatchlist_t *list = vpatchlists->framebuffer;
++    for (unsigned i = 1; i < list->header.size; ++i) {
++        vpatchlist_t *vp = &list[i];
++        if (y < vp->entry.y) continue;
++        patch_t *patch = resolve_vpatch_handle(vp->entry.patch_handle);
++        if (y - vp->entry.y >= vpatch_height(patch)) continue;
++        unsigned width = vpatch_width(patch);
++        unsigned stride = width - (vp->entry.patch_handle == VPATCH_M_THERMM);
++        if (vp->entry.x + width + stride * vp->entry.repeat > SCREENWIDTH) continue;
++        offsets[i] = draw_vpatch(line, patch, vp, offsets[i]);
++    }
++}
+ 
+-    while (buffer) {
+-        static int8_t last_frame_number = -1;
+-        int frame = scanvideo_frame_number(buffer->scanline_id);
+-        int scanline = scanvideo_scanline_number(buffer->scanline_id);
+-        if ((int8_t) frame != last_frame_number) {
+-            last_frame_number = frame;
+-            new_frame_stuff();
++extern void presto_submit_rows(unsigned, uint16_t *, const uint8_t *, const uint16_t *);
++extern void presto_join_rows(void);
++
++void presto_present(bool compose_menu, bool intermission, bool allow_worker) {
++    static bool had_borders;
++    static uint32_t line[SCREENWIDTH / 2];
++    static uint16_t menu_line[SCREENWIDTH];
++    static uint16_t offsets[VPATCHLIST_COUNT_FRAMEBUFFER];
++    unsigned next_menu_y = 0;
++    if (compose_menu) memset(offsets, 0, sizeof(offsets));
++    new_frame_stuff();
++    if (display_video_type < VIDEO_TYPE_DOUBLE) return;
++    if (intermission && !had_borders) {
++        uint16_t *panel = presto_panel_pixels();
++        unsigned bottom = demo_menu_row(SCREENHEIGHT);
++        memset(panel, 0, demo_menu_row(0) * 240 * sizeof(*panel));
++        memset(panel + bottom * 240, 0, (240 - bottom) * 240 * sizeof(*panel));
++    }
++    had_borders = intermission;
++    unsigned prefix = 0;
++    if (!PRESTO_FRAME_REFERENCE && allow_worker && !compose_menu && !intermission && display_video_type == VIDEO_TYPE_DOUBLE) {
++        // Leave the last scene row in the compositor scratch line for the status bar.
++        while (prefix + 1 < MAIN_VIEWHEIGHT && !vpatchlists->vpatch_starters[prefix]) ++prefix;
++        if (prefix) {
++            presto_submit_rows(prefix, presto_panel_pixels(), frame_buffer[display_frame_index], palette);
++            I_UpdateSound();
+         }
+-
+-        DEBUG_PINS_SET(scanline_copy, 1);
+-        if (display_video_type != VIDEO_TYPE_TEXT) {
+-            // we don't have text mode -> normal transition yet, but we may for network game, so leaving this here - we would need to put the buffer pointers back
+-            assert (buffer->data < text_scanline_buffer_start || buffer->data >= text_scanline_buffer_start + TEXT_SCANLINE_BUFFER_TOTAL_WORDS);
+-            scanline_funcs[display_video_type](buffer->data+1, scanline);
+-            if (display_video_type >= FIRST_VIDEO_TYPE_WITH_OVERLAYS) {
+-                assert(scanline < count_of(vpatchlists->vpatch_starters));
+-                int prev = 0;
+-                for (int vp = vpatchlists->vpatch_starters[scanline]; vp;) {
+-                    int next = vpatchlists->vpatch_next[vp];
+-                    while (vpatchlists->vpatch_next[prev] && vpatchlists->vpatch_next[prev] < vp) {
+-                        prev = vpatchlists->vpatch_next[prev];
+-                    }
+-                    assert(prev != vp);
+-                    assert(vpatchlists->vpatch_next[prev] != vp);
+-                    vpatchlists->vpatch_next[vp] = vpatchlists->vpatch_next[prev];
+-                    vpatchlists->vpatch_next[prev] = vp;
+-                    prev = vp;
+-                    vp = next;
++    }
++    for (int scanline = prefix; scanline < SCREENHEIGHT; ++scanline) {
++        scanline_funcs[display_video_type](line, scanline);
++        if (display_video_type >= FIRST_VIDEO_TYPE_WITH_OVERLAYS) {
++            assert(scanline < count_of(vpatchlists->vpatch_starters));
++            int prev = 0;
++            for (int vp = vpatchlists->vpatch_starters[scanline]; vp;) {
++                int next = vpatchlists->vpatch_next[vp];
++                while (vpatchlists->vpatch_next[prev] && vpatchlists->vpatch_next[prev] < vp) {
++                    prev = vpatchlists->vpatch_next[prev];
+                 }
+-                vpatchlist_t *overlays = vpatchlists->overlays[display_overlay_index];
+-                prev = 0;
+-                for (int vp = vpatchlists->vpatch_next[prev]; vp; vp = vpatchlists->vpatch_next[prev]) {
+-                    patch_t *patch = resolve_vpatch_handle(overlays[vp].entry.patch_handle);
+-                    int yoff = scanline - overlays[vp].entry.y;
+-                    if (yoff < vpatch_height(patch)) {
+-                        vpatchlists->vpatch_doff[vp] = draw_vpatch((uint16_t*)(buffer->data + 1), patch, &overlays[vp],
+-                                                                   vpatchlists->vpatch_doff[vp]);
+-                        prev = vp;
+-                    } else {
+-                        vpatchlists->vpatch_next[prev] = vpatchlists->vpatch_next[vp];
+-                    }
++                assert(prev != vp);
++                assert(vpatchlists->vpatch_next[prev] != vp);
++                vpatchlists->vpatch_next[vp] = vpatchlists->vpatch_next[prev];
++                vpatchlists->vpatch_next[prev] = vp;
++                prev = vp;
++                vp = next;
++            }
++            vpatchlist_t *overlays = vpatchlists->overlays[display_overlay_index];
++            prev = 0;
++            for (int vp = vpatchlists->vpatch_next[prev]; vp; vp = vpatchlists->vpatch_next[prev]) {
++                patch_t *patch = resolve_vpatch_handle(overlays[vp].entry.patch_handle);
++                int yoff = scanline - overlays[vp].entry.y;
++                if (yoff < vpatch_height(patch)) {
++                    vpatchlists->vpatch_doff[vp] = draw_vpatch((uint16_t*)(line), patch, &overlays[vp],
++                                                               vpatchlists->vpatch_doff[vp]);
++                    prev = vp;
++                } else {
++                    vpatchlists->vpatch_next[prev] = vpatchlists->vpatch_next[vp];
+                 }
+             }
+-            uint16_t *p = (uint16_t *) buffer->data;
+-            p[0] = video_doom_offset_raw_run;
+-            p[1] = p[2];
+-            p[2] = SCREENWIDTH - 3;
+-            buffer->data[SCREENWIDTH / 2 + 1] = video_doom_offset_raw_1p;
+-            buffer->data[SCREENWIDTH / 2 + 2] = video_doom_offset_end_of_scanline_skip_ALIGN;
+-            buffer->data_used = SCREENWIDTH / 2 + 3;
+-            DEBUG_PINS_CLR(scanline_copy, 1);
+-        } else {
+-#if SUPPORT_TEXT
+-            render_text_mode_scanline(buffer, scanline);
+-#else
+-            memset(buffer->data + 1, 0, SCREENWIDTH * 2);
+-            p[0] = video_doom_offset_raw_run;
+-            p[1] = p[2];
+-            p[2] = SCREENWIDTH - 3;
+-            buffer->data[SCREENWIDTH / 2 + 1] = video_doom_offset_raw_1p;
+-            buffer->data[SCREENWIDTH / 2 + 2] = video_doom_offset_end_of_scanline_skip_ALIGN;
+-            buffer->data_used = SCREENWIDTH / 2 + 3;
+-#endif
+         }
+-        scanvideo_end_scanline_generation(buffer);
+-#if SUPPORT_TEXT
+-        buffer = scanvideo_begin_scanline_generation_linked(display_video_type == VIDEO_TYPE_TEXT ? 2 : 1, false);
+-#else
+-        buffer = scanvideo_begin_scanline_generation(false);
+-#endif
+-    }
+-#if USE_INTERP
+-    if (interp_updated && need_save) {
+-        interp_restore_static(interp0, &interp0_save);
+-        interp_restore_static(interp1, &interp1_save);
++        if (!(scanline & 31)) I_UpdateSound();
++        bool hud = display_video_type == VIDEO_TYPE_DOUBLE;
++        if (!compose_menu && !intermission) {
++            presto_panel_row(scanline, (const uint16_t *)line, hud);
++            continue;
++        }
++        unsigned start = intermission ? demo_menu_row(scanline) : demo_row_start(scanline, hud);
++        unsigned end = intermission ? demo_menu_row(scanline + 1) : demo_row_start(scanline + 1, hud);
++        for (unsigned dy = start; dy < end; ++dy) {
++            const uint16_t *pixels = (const uint16_t *)line;
++            if (compose_menu && dy >= 30 && dy < 210) {
++                unsigned sy = ((dy - 30) * 10 + 4) / 9;
++                while (next_menu_y < sy) presto_menu_row(menu_line, next_menu_y++, offsets);
++                memcpy(menu_line, line, sizeof(menu_line));
++                presto_menu_row(menu_line, next_menu_y++, offsets);
++                M_CheatLabelsRow(menu_line, sy, palette);
++                pixels = menu_line;
++            }
++            demo_pack_row(presto_panel_pixels() + dy * 240, pixels);
++        }
+     }
+-#endif
++    if (prefix) presto_join_rows();
++    presto_frame_done();
+ }
+ #pragma GCC pop_options
+ 
+-#if PICO_ON_DEVICE
+-#define LOW_PRIO_IRQ 31
+-#include "hardware/irq.h"
+-
+-static void __not_in_flash_func(free_buffer_callback)() {
+-//    irq_set_pending(LOW_PRIO_IRQ);
+-    // ^ is in flash by default
+-#if !PICO_RP2350
+-    *((io_rw_32 *) (PPB_BASE + M0PLUS_NVIC_ISPR_OFFSET)) = 1u << LOW_PRIO_IRQ;
+-#else
+-    nvic_hw->ispr[LOW_PRIO_IRQ / 32] = 1 << (LOW_PRIO_IRQ % 32);
+-#endif
+-}
+-#endif
+-
+-//static semaphore_t init_sem;
+-static void core1() {
+-#if !PICO_ON_DEVICE
+-    void simulate_video_pio_video_doom(const uint32_t *dma_data, uint32_t dma_data_size,
+-                                       uint16_t *pixel_buffer, int32_t max_pixels, int32_t expected_width, bool overlay);
+-    scanvideo_set_simulate_scanvideo_pio_fn(VIDEO_DOOM_PROGRAM_NAME, simulate_video_pio_video_doom);
+-#endif
+-    scanvideo_setup(&VGA_MODE);
+-//    sem_release(&init_sem);
+-#if PICO_ON_DEVICE
+-    irq_set_exclusive_handler(LOW_PRIO_IRQ, fill_scanlines);
+-    irq_set_enabled(LOW_PRIO_IRQ, true);
+-    scanvideo_set_scanline_release_fn(free_buffer_callback);
+-#endif
+-    scanvideo_timing_enable(true);
+-#if PICO_ON_DEVICE
+-    irq_set_pending(LOW_PRIO_IRQ);
+-#endif
++static void core1(void) {
+     sem_release(&core1_launch);
+-    while (true) {
+-        pd_core1_loop();
+-#if PICO_ON_DEVICE
+-        tight_loop_contents();
+-#else
+-        fill_scanlines();
+-#endif
+-    }
++    for (;;) pd_core1_loop();
+ }
+ 
+ #if PICO_RP2350
+diff --git a/src/v_video.c b/src/v_video.c
+index 56da298..d5f0a5e 100644
+--- a/src/v_video.c
++++ b/src/v_video.c
+@@ -457,7 +457,7 @@ void V_DrawPatchN(int x, int y, vpatch_handle_large_t patch_handle, int repeat)
+         } while (repeat--);
+ #else
+     assert(vpatchlist);
+-    if (vpatchlist[0].header.size <= vpatchlist[0].header.max) {
++    if (vpatchlist[0].header.size < vpatchlist[0].header.max) {
+         vpatchlist[vpatchlist[0].header.size].entry.patch_handle = patch_handle;
+         vpatchlist[vpatchlist[0].header.size].entry.x = x;
+         vpatchlist[vpatchlist[0].header.size].entry.y = y;
+diff --git a/src/w_file_memory.c b/src/w_file_memory.c
+index 812823a..fdee35a 100644
+--- a/src/w_file_memory.c
++++ b/src/w_file_memory.c
+@@ -34,15 +34,12 @@
+ #endif
+ 
+ #if PICO_ON_DEVICE
+-#ifndef TINY_WAD_ADDR
+-#error TINY_WAD_ADDR must be specified
+-#endif
+-#define wad_map_base ((const uint8_t *)TINY_WAD_ADDR)
+-// simplest thing here is to use a feature, rather than a separate feature group
++extern const uint8_t presto_whx[];
++#define wad_map_base presto_whx
+ #if WHD_SUPER_TINY
+-#define ADDR_FNAME "WHX at " __XSTRING(TINY_WAD_ADDR)
++#define ADDR_FNAME "Embedded WHX"
+ #else
+-#define ADDR_FNAME "WHD at " __XSTRING(TINY_WAD_ADDR)
++#define ADDR_FNAME "Embedded WHD"
+ #endif
+ bi_decl(bi_program_feature(ADDR_FNAME));
+ #endif
+@@ -75,7 +72,7 @@ static wad_file_t *W_Memory_OpenFile(const char *path)
+ #if WHD_SUPER_TINY
+     if (fileo.mapped[0] != 'I' || fileo.mapped[1] != 'W' || fileo.mapped[2] != 'H' || fileo.mapped[3] != 'X') {
+ #if PICO_ON_DEVICE
+-        panic("No WXD at %p\n", TINY_WAD_ADDR);
++        panic("No WXD at %p\n", wad_map_base);
+ #else
+         panic("Expected WXD format");
+ #endif
+@@ -83,7 +80,7 @@ static wad_file_t *W_Memory_OpenFile(const char *path)
+ #else
+     if (fileo.mapped[0] != 'I' || fileo.mapped[1] != 'W' || fileo.mapped[2] != 'H' || fileo.mapped[3] != 'D') {
+ #if PICO_ON_DEVICE
+-        panic("No WHD at %p\n", TINY_WAD_ADDR);
++        panic("No WHD at %p\n", wad_map_base);
+ #else
+         panic("Expected WHD format");
+ #endif
