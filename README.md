@@ -11,8 +11,7 @@
 - Uses the Presto’s square display, Qw/ST Pad, built-in speaker and rear ambient lighting.
 - Firmware and game data fit together in flash. Once it’s installed, all you need is USB power and the pad.
 - Frame rate averaged **23.2 FPS at 150 MHz** in my DEMO1 test on the Presto. I’d like to get that up to 30 FPS.
-
-I coded this Presto port with Codex using Astra 6.2.
+- Coded with Codex using GPT-6.2 Astra Medium.
 
 ## Quick Play
 
