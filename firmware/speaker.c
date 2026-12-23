@@ -16,8 +16,10 @@ int presto_sound_muted;
 static uint32_t silence = 128u << 16;
 #if PRESTO_PIEZO_GAIN
 #include "piezo_mix.h"
+#if !PRESTO_CHIPTUNE
 static struct piezo_filter filter;
 static int low_accum;
+#endif
 static unsigned pwm_period;
 #endif
 
@@ -50,7 +52,12 @@ void presto_speaker_init(audio_buffer_pool_t *buffers, unsigned rate)
     unsigned slice = pwm_gpio_to_slice_num(pin);
     pwm_config pwm = pwm_get_default_config();
 #if PRESTO_PIEZO_GAIN
+#if PRESTO_CHIPTUNE
+    // The chiptune mixer produces one sample per PWM period directly.
+    pwm_period = (clock_get_hz(clk_sys) + rate / 2) / rate;
+#else
     pwm_period = (2 * clock_get_hz(clk_sys) + rate / 2) / rate;
+#endif
     pwm_config_set_wrap(&pwm, pwm_period - 1);
     silence = (pwm_period / 2) << 16;
     unsigned dreq = pwm_get_dreq(slice);
@@ -84,9 +91,12 @@ void presto_speaker_queue(audio_buffer_t *buffer)
         memcpy(pair, buffer->buffer->bytes + 4 * i, sizeof(pair));
 #if PRESTO_PIEZO_GAIN
         int mono = (pair[0] + pair[1]) / 2;
+#if !PRESTO_CHIPTUNE
+        // Chiptune PCM is filtered and limited in chip_mix().
         mono = piezo_presence(mono, &low_accum);
         if (!piezo_decimate(&filter, piezo_loudness(mono), &mono)) continue;
         mono = piezo_master_gain(mono);
+#endif
         uint32_t duty = piezo_duty(mono, pwm_period);
 #else
         uint32_t duty = (uint32_t)(pair[0] + pair[1] + 65536) >> 9;

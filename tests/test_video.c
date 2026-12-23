@@ -1,5 +1,6 @@
 #include "video.h"
 #include "demo_video.h"
+#include "demo_column_cache.h"
 #include "packed_row.h"
 
 #include <assert.h>
@@ -92,6 +93,158 @@ static void test_solid_row_bounds(void)
     }
 }
 
+static void test_column_cache(void)
+{
+    static demo_column_cache banks[2];
+    /* row -1 wraps to row 127 on a wall. A masked column can have fewer
+     * encoded rows than its patch height, and needs a defined edge pixel. */
+    assert(demo_column_last(-1, 5, 128, true) == 127);
+    assert(demo_column_last(-1, 5, 128, false) == 5);
+    assert(demo_column_last(-1, 5, 127, true) == 5);
+    assert(demo_column_last(0, 5, 128, true) == 5);
+    assert(demo_column_last(0, 100, 64, true) == 63);
+    uint8_t edge[128] = {9};
+    edge[127] = 55;
+    demo_column_pad(edge, 127, 128);
+    assert(edge[127] == 55);
+    demo_column_pad(edge, 5, 128);
+    assert(edge[127] == 9);
+    edge[127] = 44;
+    demo_column_pad(edge, 126, 127);
+    assert(edge[127] == 9);
+    edge[63] = 80;
+    demo_column_pad(edge, 63, 64);
+    assert(edge[64] == 80 && edge[127] == 9);
+    uint8_t *a, *b;
+    assert(!demo_column_lookup(banks, 1, 0, 0, &a));
+    a[0] = 42;
+    assert(demo_column_lookup(banks, 1, 0, 0, &b) && b[0] == 42);
+    /* An earlier frame only decoded part of this column. */
+    assert(!demo_column_lookup(banks, 1, 0, 127, &a));
+    for (unsigned i = 0; i < 128; ++i) a[i] = (uint8_t)(255 - i);
+    assert(!demo_column_lookup(banks + 1, 1, 0, 127, &b));
+    memset(b, 17, 128);
+    for (unsigned i = 0; i < 128; ++i) {
+        assert(demo_column_lookup(banks, 1, 0, i, &a) && a[i] == 255 - i);
+        assert(demo_column_lookup(banks + 1, 1, 0, i, &b) && b[i] == 17);
+    }
+    /* Collisions on either key must never reuse another column's pixels. */
+    assert(!demo_column_lookup(banks, 1, demo_column_slots, 10, &a));
+    memset(a, 3, 11);
+    assert(!demo_column_lookup(banks, 1 + demo_column_slots, demo_column_slots, 5, &a));
+    memset(a, 4, 6);
+    assert(!demo_column_lookup(banks, 1, 0, 0, &a));
+    a[0] = 1;
+    assert(demo_column_lookup(banks + 1, 1, 0, 127, &b) && b[127] == 17);
+}
+
+static void test_scene_clip(void)
+{
+    /* Include empty intervals and both edges of the 320-column viewport. */
+    for (int first = 0; first <= 320; ++first) {
+        unsigned leading = 0;
+        unsigned visible = 0;
+        for (int end = first; end <= 320; ++end) {
+            int left = first, right = end;
+            unsigned skipped = demo_clip_scene(&left, &right);
+            assert(skipped == leading);
+            assert(45 <= left && left <= right && right <= 275);
+            assert((unsigned)(right - left) == visible);
+            if (visible) assert(left - first == (int)skipped);
+            if (end > first)
+                assert(demo_wall_outside_scene(first, end - 1) == !visible);
+            if (end < 45) ++leading;
+            else if (end < 275) ++visible;
+        }
+    }
+}
+
+static void test_scene_expansion(void)
+{
+    _Alignas(4) uint8_t storage[320 + 8];
+    for (unsigned offset = 1; offset <= 4; ++offset) {
+        memset(storage, 0xa5, sizeof storage);
+        uint8_t *row = storage + offset;
+        for (unsigned x = 0; x < 320; ++x) row[x] = (uint8_t)x;
+        demo_square_scene_row(row);
+        for (unsigned x = 0; x < 240; ++x)
+            assert(row[x * 4 / 3] == (uint8_t)(45 + (2 * x + 1) * 230 / 480));
+        for (unsigned x = 3; x < 320; x += 4)
+            assert(row[x] == row[x - 1]);
+        assert(row[-1] == 0xa5 && row[320] == 0xa5);
+    }
+}
+
+static void test_fast_scene_clip(void)
+{
+    for (int x = 0; x < 320; ++x) {
+        bool visible = x >= 45 && x < 275;
+        assert(demo_scene_column(x, false, true) == x);
+        assert(demo_scene_column(x, true, false) == (visible ? x : -1));
+        int expected = visible && (x & 1) ? (x - 45) / 2 : -1;
+        assert(demo_scene_column(x, true, true) == expected);
+    }
+    // A wall or sprite can begin or end between samples, including a
+    // one-column interval with no sample. Also exercise a reversed texture.
+    for (int first = 0; first <= 320; ++first) {
+        for (int end = first; end <= 320; ++end) {
+            int left = first, right = end;
+            unsigned skipped = demo_clip_samples(&left, &right, true);
+            assert(left >= 45 && left <= right && right <= 275);
+            unsigned step = (first & 1) ? 0x158a1u : 0u - 0x311fbu;
+            unsigned frac = 0xfff1ffffu + step * skipped;
+            int next = left;
+            for (int x = first; x < end; ++x) {
+                if (x < 45 || x >= 275 || !(x & 1)) continue;
+                assert(next == x && next < right);
+                assert(frac == 0xfff1ffffu + step * (unsigned)(x - first));
+                next += 2;
+                frac += 2 * step;
+            }
+            assert(next >= right);
+        }
+    }
+}
+
+static void test_fast_scene_spans(void)
+{
+    // Packed coordinates wrap and carry across the two texture axes.
+    const uint32_t steps[] = {0, 1, 0x0001ffffu, 0x80238fffu, 0xffffffffu};
+    for (unsigned i = 0; i < sizeof steps / sizeof *steps; ++i) {
+        uint32_t pos = 0xfffff000u, step = steps[i], full = pos;
+        for (unsigned x = 0; x < 320; ++x, full += step) {
+            assert(demo_span_start(pos, step, x, false) == full);
+            int sample = demo_scene_column((int)x, true, true);
+            if (sample < 0) continue;
+            uint32_t fast = demo_span_start(pos, step, (unsigned)sample, true);
+            assert(fast == full);
+            assert(fast + 2u * step == full + step + step);
+        }
+    }
+}
+
+static void test_fast_scene_expansion(void)
+{
+    _Alignas(4) uint8_t storage[320 + 8];
+    for (unsigned offset = 1; offset <= 4; ++offset) {
+        uint8_t *row = storage + offset;
+        for (unsigned y = 0; y < 168; ++y) {
+            memset(storage, 0xa5, sizeof storage);
+            for (unsigned k = 0; k < demo_fast_width; ++k)
+                row[k] = (uint8_t)(45 + 2 * k + 17 * y);
+            demo_fast_scene_row(row);
+            for (unsigned x = 0; x < 240; ++x) {
+                unsigned original = (2 * x + 1) * 230 / 480;
+                unsigned expected = 45 + (original & ~1u);
+                assert(row[x * 4 / 3] == (uint8_t)(expected + 17 * y));
+            }
+            for (unsigned x = 3; x < 320; x += 4)
+                assert(row[x] == row[x - 1]);
+            assert(row[-1] == 0xa5 && row[320] == 0xa5);
+        }
+    }
+}
+
 int main(void)
 {
     // Every selected menu pixel has an owner, inside the centered 4:3 area.
@@ -116,20 +269,13 @@ int main(void)
         demo_present_indexed_row(direct, y, indices, colors);
     }
     assert(memcmp(reference, direct, sizeof direct) == 0);
-    for (int first = 0; first < 320; ++first) {
-        bool visible = false;
-        for (int last = first; last < 320; ++last) {
-            visible |= last >= 45 && last <= 274;
-            assert(demo_wall_outside_scene(first, last) == !visible);
-        }
-    }
+    test_column_cache();
+    test_scene_clip();
+    test_scene_expansion();
+    test_fast_scene_clip();
+    test_fast_scene_spans();
+    test_fast_scene_expansion();
     test_solid_row_bounds();
-    uint8_t scene[322] = {0};
-    for (unsigned x = 0; x < 320; ++x) scene[1 + x] = (uint8_t)x;
-    demo_square_scene_row(scene + 1);
-    for (unsigned x = 0; x < 240; ++x)
-        assert(scene[1 + x * 4 / 3] == (uint8_t)(45 + (2 * x + 1) * 230 / 480));
-    assert(!scene[0] && !scene[321]);
     test_demo_view(false);
     test_demo_view(true);
     test_scaling();

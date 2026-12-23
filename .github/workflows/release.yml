@@ -34,7 +34,7 @@ jobs:
           make check check-pad
           echo "87ea79020578fa2e72fc204f67ff2ce45bd73a266a369670da7a019028b0d893  build/rp2040-doom/doom1.whx" | sha256sum -c -
           tools/build_display.sh
-          PRESTO_WHD= PRESTO_TIMING_DMA=1 PRESTO_PIEZO_GAIN=1 tools/build_demo.sh
+          PRESTO_WHD= PRESTO_SYS_CLK_MHZ=250 PRESTO_CHIPTUNE=1 PRESTO_FAST_VIEW=0 tools/build_demo.sh
       - name: Package matching source and notices
         shell: bash
         run: |

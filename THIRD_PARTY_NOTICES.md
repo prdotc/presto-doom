@@ -6,6 +6,7 @@ The DOOM-derived firmware uses GPL v2. Keep the copyright notices, license texts
 | --- | --- |
 | DOOM engine and Chocolate Doom | id Software, Simon Howard and contributors. The engine is GPL-covered. Preserve each file’s grant, including GPL v2 or later where specified. [DOOM license](https://github.com/id-Software/DOOM/blob/master/LICENSE.TXT) |
 | rp2040-doom and WHD converter | Graham Sanderson and contributors. Engine-derived code keeps its original terms. Independent RP-specific portions use BSD-3-Clause. [Upstream license breakdown](https://github.com/kilograham/rp2040-doom/tree/29a453c980918a03e40fc8b69b024e7a3bdb5dc2#rp2040-doom-licenses) |
+| Presto Doom clock profiles and display timing | Adapted from [vwillcox’s Presto Doom fork](https://github.com/vwillcox/presto-doom/tree/f33272248bf5704dcc69e600cf6b0d03b40e0d06) at revision `f33272248bf5704dcc69e600cf6b0d03b40e0d06`. The source files retain their GPL notices. |
 | emu8950 OPL emulation | Mitsutaka Okazaki and Graham Sanderson, MIT. [Source notice](https://github.com/kilograham/rp2040-doom/blob/29a453c980918a03e40fc8b69b024e7a3bdb5dc2/opl/emu8950.c) |
 | ADPCM-XQ | David Bryant, BSD-3-Clause. [Full notice](licenses/adpcm-xq.txt) |
 | Presto display driver and Pimoroni Pico libraries | Pimoroni Ltd. Retain the upstream MIT notices and component-specific notices. [Presto](licenses/presto-MIT.txt) · [Pimoroni Pico](licenses/pimoroni-pico.txt) |

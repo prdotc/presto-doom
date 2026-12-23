@@ -5,7 +5,15 @@
 #include <stdint.h>
 #include <string.h>
 
-enum { demo_scene_left = 45, demo_scene_width = 230 };
+#ifndef PRESTO_FAST_VIEW
+#define PRESTO_FAST_VIEW 0
+#endif
+
+enum {
+    demo_scene_left = 45,
+    demo_scene_width = 230,
+    demo_fast_width = demo_scene_width / 2
+};
 
 /* Wall ranges include both endpoints. Keep partially visible ranges intact
  * so texture interpolation uses the same endpoints as the full view. */
@@ -14,33 +22,104 @@ static inline bool demo_wall_outside_scene(int first, int last)
     return last < demo_scene_left || first >= demo_scene_left + demo_scene_width;
 }
 
+/* Clip [first, end) after setting up texture interpolation. Advance its phase
+ * by the returned number of input columns discarded from the left. */
+static inline unsigned demo_clip_scene(int *first, int *end)
+{
+    const int right = demo_scene_left + demo_scene_width;
+    if (*end <= demo_scene_left) {
+        unsigned skipped = (unsigned)*end - (unsigned)*first;
+        *first = *end = demo_scene_left;
+        return skipped;
+    }
+    if (*first >= right) {
+        *first = *end = right;
+        return 0;
+    }
+    if (*end > right) *end = right;
+    if (*first >= demo_scene_left) return 0;
+    unsigned skipped = (unsigned)demo_scene_left - (unsigned)*first;
+    *first = demo_scene_left;
+    return skipped;
+}
+
+/* Keep the same sampling grid across all adjacent walls, sprites and gaps.
+ * Geometry and occlusion still use the original projected coordinates. */
+static inline unsigned demo_clip_samples(int *first, int *end, bool fast)
+{
+    unsigned skipped = demo_clip_scene(first, end);
+    if (fast && *first < *end && ((*first - demo_scene_left) & 1)) {
+        ++*first;
+        ++skipped;
+    }
+    return skipped;
+}
+
+/* Pack only after clipping. The flat renderer can then process each span
+ * contiguously, stepping twice as far through the original texture. */
+static inline int demo_scene_column(int x, bool cropped, bool fast)
+{
+    if (!cropped) return x;
+    unsigned offset = (unsigned)x - demo_scene_left;
+    if (offset >= demo_scene_width || (fast && (offset & 1))) return -1;
+    return fast ? (int)(offset / 2) : x;
+}
+
+/* A floor or ceiling span has one combined, wrapping texture accumulator.
+ * Apply the stride to its packed step so carries match the original span. */
+static inline uint32_t demo_span_start(uint32_t position, uint32_t step,
+                                       unsigned column, bool fast)
+{
+    unsigned x = fast ? demo_scene_left + 2 * column : column;
+    return position + step * x;
+}
+
+/* Expand 115 samples to the usual 320-byte background before drawing UI.
+ * One block of 23 samples covers 48 visible pixels in 16 groups of three.
+ * The panel drops each fourth byte. Traverse right to left to allow overlap. */
+static inline void demo_fast_scene_row(uint8_t *row)
+{
+    for (int block = 4; block >= 0; --block) {
+        const uint8_t *src = row + block * 23;
+        uint8_t *dest = row + block * 64;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 16
+#endif
+        for (int g = 15; g >= 0; --g) {
+            uint8_t a = src[(6 * g + 1) * 23 / 96];
+            uint8_t b = src[(6 * g + 3) * 23 / 96];
+            uint8_t c = src[(6 * g + 5) * 23 / 96];
+            uint8_t word[4] = {a, b, c, c};
+            memcpy(dest + g * 4, word, sizeof word);
+        }
+    }
+}
+
 /* Expand the center 230 scene pixels in place before DOOM draws its UI.
  * The panel scaler later takes the first three pixels of each four.
  * Work toward the center so unread pixels survive the expansion. */
 static inline void demo_expand_triplet(uint8_t *dest, const uint8_t *src)
 {
-    uint8_t a = src[0], b = src[1], c = src[2];
-    dest[0] = a;
-    dest[1] = b;
-    dest[2] = dest[3] = c;
+    /* A word load captures the triplet before any overlapping store.
+     * The extra byte read is at most column 275 of the 320-byte row. */
+    uint32_t packed;
+    memcpy(&packed, src, sizeof packed);
+    unsigned char *bytes = (unsigned char *)&packed;
+    bytes[3] = bytes[2];
+    memcpy(dest, &packed, sizeof packed);
 }
 
 static inline void demo_square_scene_row(uint8_t *row)
 {
     /* Each block consumes 23 source pixels and fills 32 framebuffer bytes.
-     * The five left blocks expand forward and the five right blocks backward.
-     * Keep each source triplet in registers before writing overlapping bytes. */
+     * Mirror the source triplets and destination words about the row center. */
     for (unsigned block = 0; block < 5; ++block) {
-        uint8_t *dest = row + block * 32;
-        const uint8_t *src = row + demo_scene_left + block * 23;
-        for (unsigned group = 0; group < 8; ++group)
-            demo_expand_triplet(dest + group * 4, src + (group * 23 + 3) / 8);
-    }
-    for (unsigned block = 10; block-- > 5;) {
-        uint8_t *dest = row + block * 32;
-        const uint8_t *src = row + demo_scene_left + block * 23;
-        for (unsigned group = 8; group-- > 0;)
-            demo_expand_triplet(dest + group * 4, src + (group * 23 + 3) / 8);
+        for (unsigned group = 0; group < 8; ++group) {
+            unsigned dx = block * 32 + group * 4;
+            unsigned sx = demo_scene_left + block * 23 + (group * 23 + 3) / 8;
+            demo_expand_triplet(row + dx, row + sx);
+            demo_expand_triplet(row + (320 - 4 - dx), row + (320 - 3 - sx));
+        }
     }
 }
 

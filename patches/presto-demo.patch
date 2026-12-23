@@ -8,8 +8,124 @@ index 3b95cca..d40dcd7 100644
  endforeach()
 +
 +include("${PRESTO_PROJECT}/firmware/engine.cmake")
+diff --git a/opl/emu8950.c b/opl/emu8950.c
+index de7fcc1..48cc162 100644
+--- a/opl/emu8950.c
++++ b/opl/emu8950.c
+@@ -1884,8 +1884,12 @@ void OPL_calc_buffer_stereo(OPL *opl, int32_t *buffer, uint32_t nsamples) {
+ #else
+         uint16_t raw = buffer[i] >> 1; // _MO()
+ #endif
+-        // todo clamp?
+-        buffer[i] = (raw << 16u) | raw;
++#if PRESTO_PIEZO_GAIN
++        // Apply the Pico mixer's gain once before duplicating the mono
++        // sample. Preserve the original 16-bit wrap in each channel.
++        raw = (uint16_t)((uint32_t)raw << 3);
++#endif
++        buffer[i] = ((uint32_t)raw << 16u) | raw;
+     }
+ #endif
+ }
+diff --git a/opl/opl_api.c b/opl/opl_api.c
+index aeb9f45..2898413 100644
+--- a/opl/opl_api.c
++++ b/opl/opl_api.c
+@@ -250,8 +250,6 @@ unsigned int OPL_ReadStatus(void)
+ 
+ void OPL_WriteRegister(int reg, int value)
+ {
+-    int i;
+-
+     if (reg & 0x100)
+     {
+         OPL_WritePort(OPL_REGISTER_PORT_OPL3, reg);
+@@ -261,6 +259,11 @@ void OPL_WriteRegister(int reg, int value)
+         OPL_WritePort(OPL_REGISTER_PORT, reg);
+     }
+ 
++#if PRESTO_CHIPTUNE
++    // The software oscillator accepts writes immediately. No OPL bus delay.
++    OPL_WritePort(OPL_DATA_PORT, value);
++#else
++    int i;
+     // For timing, read the register port six times after writing the
+     // register number to cause the appropriate delay
+ 
+@@ -289,6 +292,7 @@ void OPL_WriteRegister(int reg, int value)
+     {
+         OPL_ReadStatus();
+     }
++#endif
+ }
+ 
+ // Detect the presence of an OPL chip
+diff --git a/opl/opl_pico.c b/opl/opl_pico.c
+index eb3ee0e..eea5014 100644
+--- a/opl/opl_pico.c
++++ b/opl/opl_pico.c
+@@ -239,6 +239,8 @@ void OPL_Pico_Mix_callback(audio_buffer_t *audio_buffer)
+             for(int i=nsamples-1; i>=0; i--) {
+                 sndptr[i*2] = sndptr[i*2 + 1] = sndptr[i];
+             }
++#elif PRESTO_CHIPTUNE
++            chip_render((int16_t *)audio_buffer->buffer->bytes + filled * 2, nsamples);
+ #elif USE_EMU8950_OPL
+             if (nsamples) {
+                 int32_t *sndptr32 = (int32_t *) (audio_buffer->buffer->bytes + filled * 4);
+@@ -262,7 +264,7 @@ void OPL_Pico_Mix_callback(audio_buffer_t *audio_buffer)
+             AdvanceTime(nsamples);
+         }
+         audio_buffer->sample_count = audio_buffer->max_sample_count;
+-#if !USE_WOODY_OPL
++#if !PRESTO_CHIPTUNE && !USE_WOODY_OPL && !(PRESTO_PIEZO_GAIN && USE_EMU8950_OPL && EMU8950_LINEAR)
+         int16_t *samples = (int16_t *)audio_buffer->buffer->bytes;
+         for(uint i=0;i<audio_buffer->sample_count * 2; i++) {
+             samples[i] <<= 3;
+@@ -311,6 +313,8 @@ static int OPL_Pico_Init(unsigned int port_base)
+ 
+ #if USE_WOODY_OPL
+         adlib_init(mixing_freq);
++#elif PRESTO_CHIPTUNE
++        chip_reset();
+ #elif USE_EMU8950_OPL
+         emu8950_opl = OPL_new(3579552, PICO_SOUND_SAMPLE_FREQ); // todo check rate
+ #else
+@@ -416,6 +420,8 @@ static void WriteRegister(unsigned int reg_num, unsigned int value)
+         default:
+ #if USE_WOODY_OPL
+             adlib_write(reg_num, value);
++#elif PRESTO_CHIPTUNE
++            chip_write(reg_num, value);
+ #elif USE_EMU8950_OPL
+             OPL_writeReg(emu8950_opl, reg_num, value);
+ #else
+diff --git a/opl/slot_render.cpp b/opl/slot_render.cpp
+index b80dc9b..af23e25 100644
+--- a/opl/slot_render.cpp
++++ b/opl/slot_render.cpp
+@@ -462,7 +462,18 @@ template <int F_NUM, typename F> uint32_t slot_envelope_loop(F&& fn, SLOT_RENDER
+ #if PICO_ON_DEVICE && EMU8950_ASM
+     // we lookup in mod_buffer at buffer_mod_buffer_offset + sample_ptr_in_buffer / 2
+     slot->buffer_mod_buffer_offset = (uintptr_t)slot->mod_buffer - ((uintptr_t)slot->buffer) / 2;
+-    s = test_slot_asm(slot, nsamples, eg_counter, F_NUM);
++    // The pitch modulator advances BEFORE each sample. When the whole
++    // block stays on one LFO step, fold its signed offset into the phase
++    // increment and use the paired constant-step assembly routine. The
++    // parent advances the global LFO once per block, independent of slots.
++    unsigned routine = F_NUM;
++    constexpr unsigned shift = PM_DP_BITS - PM_PG_BITS;
++    if ((F_NUM & 1) && ((pm_phase + 1) >> shift) == ((pm_phase + nsamples) >> shift)) {
++        unsigned idx = ((pm_phase + 1) >> shift) & (PM_PG_WIDTH - 1);
++        interp1->base[0] = efix_pg_pm_x_fnum3ff + efix_pm_table[idx] * slot->efix_pg_phase_multiplier;
++        routine &= ~1u;
++    }
++    s = test_slot_asm(slot, nsamples, eg_counter, routine);
+     slot->pg_phase = interp1->accum[0];
+     return s;
+ #endif
 diff --git a/opl/slot_render_pico.S b/opl/slot_render_pico.S
-index 7fecf35..467a6bb 100644
+index 7fecf35..5d59d51 100644
 --- a/opl/slot_render_pico.S
 +++ b/opl/slot_render_pico.S
 @@ -62,7 +62,11 @@ decay_rate_def_table:
@@ -24,8 +140,46 @@ index 7fecf35..467a6bb 100644
  #include "pico/asm_helper.S"
  #include "hardware/regs/sio.h"
  
+@@ -126,8 +130,7 @@ decay_rate_def_table:
+     movs rl_tmp1, #1
+     str rl_tmp1, [rl_interp, #INTERP1_ADD_RAW1]
+     ldr rl_tmp0, [rl_interp, #INTERP1_PEEK1]
+-    ldrb rl_tmp0, [rl_tmp0] // pm
+-    sxtb rl_tmp0, rl_tmp0
++    ldrsb rl_tmp0, [rl_tmp0] // signed pitch modulation
+     ldr rl_tmp1, [rl_interp, #INTERP1_BASE2_AKA_PG_PHASE_MULTIPLIER]
+     muls rl_tmp0, rl_tmp1
+     ldr rl_tmp1, [rl_interp, #INTERP1_BASE0]
+@@ -156,21 +159,12 @@ decay_rate_def_table:
+     adds rl_tmp1, rl_tmp2
+ .endif
+ 
+-    // int16_t t = exp_table[att&0xff];
+-    lsls rl_tmp0, rl_tmp1, #24
+-    lsrs rl_tmp0, rl_tmp0, #23        // rl_tmp0 = (att&0xff) *2
+-    add  rl_tmp0, rh_exp_table // or load
+-    ldrh rl_tmp0, [rl_tmp0]
+-
+-    // int16_t res = t >> ((att>>8)&127);
+-    // todo this is currently res : ~res but we can inverted our OR table
+-    // return ((att & 0x8000) ? ~res : res);
+-    lsls rl_tmp1,  #17
+-    sbcs rl_tmp2, rl_tmp2
+-
+-    mvns rl_tmp2, rl_tmp2 // todo remove this too, but we need to fix up fm
+-
+-    lsrs rl_tmp1, #25
++    // Cortex-M33: low byte indexes the halfword table, bit 15 selects
++    // the complement mask and bits 8..14 give the attenuation shift.
++    uxtb rl_tmp0, rl_tmp1
++    ldrh rl_tmp0, [rh_exp_table, rl_tmp0, lsl #1]
++    sbfx rl_tmp2, rl_tmp1, #15, #1
++    ubfx rl_tmp1, rl_tmp1, #8, #7
+     lsrs rl_tmp0, rl_tmp1
+     // todo: inaudible todo force zeros for now
+     beq 9f
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index a752924..c192f2c 100644
+index a752924..3626a21 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -484,7 +484,7 @@ function(add_doom_tiny SUFFIX RENDER_LIB)
@@ -65,7 +219,17 @@ index a752924..c192f2c 100644
  
  #        PICO_DOOM_INFO=1
      )
-@@ -638,28 +635,7 @@ if (PICO_SDK)
+@@ -566,7 +563,8 @@ function(add_doom_tiny SUFFIX RENDER_LIB)
+         PICO_DEBUG_MALLOC=1
+         EMU8950_NO_RATECONV=1
+ 
+-        PICO_CORE1_STACK_SIZE=0x4f8
++        # Core 1 can now run the OPL song restart path in scratch X.
++        PICO_CORE1_STACK_SIZE=0xc00
+ 
+         NO_IERROR=1
+     )
+@@ -638,28 +636,7 @@ if (PICO_SDK)
      target_compile_definitions(doom_tiny PRIVATE
              TINY_WAD_ADDR=0x10040000
      )
@@ -577,8 +741,89 @@ index 570795e..4b7295b 100644
      memset(line_mapped_bitmap, 0, bitmap_size);
      line_special_cleared_bitmap = Z_Malloc(bitmap_size, PU_LEVEL,0);
      memset(line_special_cleared_bitmap, 0, bitmap_size);
+diff --git a/src/doom/r_bsp.c b/src/doom/r_bsp.c
+index 56f9ff9..10bac80 100644
+--- a/src/doom/r_bsp.c
++++ b/src/doom/r_bsp.c
+@@ -33,10 +33,6 @@
+ // State.
+ #include "doomstat.h"
+ #include "r_state.h"
+-#if PICO_ON_DEVICE
+-#include "i_sound.h"
+-#include "pico/time.h"
+-#endif
+ //#include "r_local.h"
+ 
+ 
+@@ -549,14 +545,6 @@ void R_RenderBSPNode (int bspnum, node_coord_t *bbox)
+         return;
+     }
+ 
+-#if PICO_ON_DEVICE
+-    static int t0;
+-    uint32_t t = time_us_32();
+-    if ((t - t0) > 3000) {
+-        I_UpdateSound();
+-        t0 = t;
+-    }
+-#endif
+     bsp = &nodes[bspnum];
+ 
+     // Decide which side the view point is on.
+diff --git a/src/doom/r_data_whd.c b/src/doom/r_data_whd.c
+index af2dc3f..bd153f3 100644
+--- a/src/doom/r_data_whd.c
++++ b/src/doom/r_data_whd.c
+@@ -20,6 +20,7 @@
+ 
+ #if USE_WHD
+ #include <stdio.h>
++#include <string.h>
+ 
+ #include "deh_main.h"
+ #include "i_swap.h"
+@@ -131,7 +132,12 @@ void R_GenerateLookup (int texnum)
+ {
+ }
+ 
++// Wall columns tend to reuse the same small set of patches. Only core 0
++// assigns drawable IDs. Verify the full ID before accepting a cached slot.
++static uint8_t drawable_hint[64];
++
+ void reset_framedrawables(void) {
++    memset(drawable_hint, 0xff, sizeof(drawable_hint));
+ //    printf("FD %d\n", num_framedrawables);
+     num_framedrawables = 0;
+     translated_fds[0] = translated_fds[1] = translated_fds[2] = 0xff;
+@@ -148,7 +154,7 @@ void reset_framedrawables(void) {
+ 
+ framedrawable_t *lookup_texture(int real_id) {
+     if (!real_id) return NULL; // E4M5 at least has 0 as texture values
+-    // todo hash table
++    unsigned slot = (unsigned)real_id & 63u;
+     framedrawable_t *fd = framedrawables;
+     if (dc_translation_index) {
+         // since the only things translated are the players, we just track one fd per translation index
+@@ -158,11 +164,16 @@ framedrawable_t *lookup_texture(int real_id) {
+         translated_fds[dc_translation_index-1] = num_framedrawables;
+         fd += num_framedrawables;
+     } else {
++        unsigned hint = drawable_hint[slot];
++        if (hint < num_framedrawables && fd[hint].real_id == real_id)
++            return fd + hint;
+         for (int i = 0; i < num_framedrawables; i++, fd++) {
+             if (fd->real_id == real_id) {
++                drawable_hint[slot] = i;
+                 return fd;
+             }
+         }
++        drawable_hint[slot] = num_framedrawables;
+     }
+     hard_assert(num_framedrawables < MAX_FRAME_DRAWABLES);
+     num_framedrawables++;
 diff --git a/src/doom/r_main.c b/src/doom/r_main.c
-index 9709859..3db7cf2 100644
+index 9709859..ba558bf 100644
 --- a/src/doom/r_main.c
 +++ b/src/doom/r_main.c
 @@ -28,6 +28,8 @@
@@ -640,6 +885,26 @@ index 9709859..3db7cf2 100644
  
      viewsin = finesine(viewangle >> ANGLETOFINESHIFT);
      viewcos = finecosine(viewangle >> ANGLETOFINESHIFT);
+@@ -1189,7 +1227,9 @@ void R_RenderPlayerView(player_t *player) {
+     NetUpdate();
+ 
+ #if PICO_ON_DEVICE
+-//    gpio_put(22, 1);
++    // NetUpdate can process menu input and change sounds. Only lend the
++    // mixer to core 1 between these two calls, during read-only traversal.
++    pd_begin_audio();
+ #endif
+ #if DOOM_SMALL
+     sector_check_reset();
+@@ -1213,7 +1253,7 @@ void R_RenderPlayerView(player_t *player) {
+     R_RenderBSPNode(numnodes -1, bbox);
+ #endif
+ #if PICO_ON_DEVICE
+-//    gpio_put(22, 0);
++    pd_end_audio();
+ #endif
+ 
+     // Check for new console commands.
 diff --git a/src/doom/r_main.h b/src/doom/r_main.h
 index f717edd..c5ae151 100644
 --- a/src/doom/r_main.h
@@ -654,7 +919,7 @@ index f717edd..c5ae151 100644
  void R_RenderPlayerView (player_t *player);
  
 diff --git a/src/doom/r_segs.c b/src/doom/r_segs.c
-index d6f21aa..989f2c1 100644
+index d6f21aa..3842575 100644
 --- a/src/doom/r_segs.c
 +++ b/src/doom/r_segs.c
 @@ -30,6 +30,9 @@
@@ -667,7 +932,64 @@ index d6f21aa..989f2c1 100644
  #include "r_local.h"
  #include "r_sky.h"
  #if PICO_DOOM
-@@ -554,6 +557,7 @@ R_StoreWallRange
+@@ -262,7 +265,24 @@ void R_RenderSegLoop(void) {
+     int top;
+     int bottom;
+ 
+-    for (; rw_x < rw_stopx; rw_x++) {
++    // Derive steps from the original wall endpoints, then skip the hidden
++    // columns. Unsigned multiplication preserves the fixed-point wrap.
++    const unsigned stride = PRESTO_FAST_VIEW && presto_crop_scene_columns ? 2u : 1u;
++    if (presto_crop_scene_columns) {
++        unsigned skip = demo_clip_samples(&rw_x, &rw_stopx, PRESTO_FAST_VIEW);
++        if (rw_x >= rw_stopx) return;
++        if (skip) {
++            rw_scale += skip * rw_scalestep;
++            topfrac += skip * topstep;
++            bottomfrac += skip * bottomstep;
++            if (toptexture) pixhigh += skip * pixhighstep;
++            if (bottomtexture) pixlow += skip * pixlowstep;
++        }
++    }
++
++    // Keep rw_x in the original coordinate system for the clip arrays,
++    // lighting, sky and wall texture lookups.
++    for (; rw_x < rw_stopx; rw_x += stride) {
+ #if PD_SCALE_SORT
+         pd_scale = rw_scale;
+ #endif
+@@ -409,7 +429,7 @@ void R_RenderSegLoop(void) {
+             if (toptexture) {
+                 // top wall
+                 mid = pixhigh >> HEIGHTBITS;
+-                pixhigh += pixhighstep;
++                pixhigh += stride * pixhighstep;
+ 
+                 if (mid >= floorclip[rw_x] - FLOOR_CEILING_CLIP_OFFSET)
+                     mid = floorclip[rw_x] - FLOOR_CEILING_CLIP_OFFSET - 1;
+@@ -436,7 +456,7 @@ void R_RenderSegLoop(void) {
+             if (bottomtexture) {
+                 // bottom wall
+                 mid = (pixlow + HEIGHTUNIT - 1) >> HEIGHTBITS;
+-                pixlow += pixlowstep;
++                pixlow += stride * pixlowstep;
+ 
+                 // no space above wall?
+                 if (mid <= ceilingclip[rw_x] - FLOOR_CEILING_CLIP_OFFSET)
+@@ -512,9 +532,9 @@ void R_RenderSegLoop(void) {
+             }
+         }
+ 
+-        rw_scale += rw_scalestep;
+-        topfrac += topstep;
+-        bottomfrac += bottomstep;
++        rw_scale += stride * rw_scalestep;
++        topfrac += stride * topstep;
++        bottomfrac += stride * bottomstep;
+     }
+ }
+ 
+@@ -554,6 +574,7 @@ R_StoreWallRange
  
      // mark the segment as visible for auto map
      line_set_mapped(linedef);
@@ -675,11 +997,50 @@ index d6f21aa..989f2c1 100644
  
      // calculate rw_distance for scale calculation
  #if WHD_SUPER_TINY
+@@ -958,4 +979,4 @@ void pd_add_column2(pd_column_type type) {
+     }
+     pd_add_column(type);
+ }
+-#endif
+\ No newline at end of file
++#endif
 diff --git a/src/doom/r_things.c b/src/doom/r_things.c
-index 3f55fe9..fff4555 100644
+index 3f55fe9..49b17e0 100644
 --- a/src/doom/r_things.c
 +++ b/src/doom/r_things.c
-@@ -637,6 +637,10 @@ R_DrawVisSprite
+@@ -45,6 +45,9 @@ int no_draw_psprites;
+ #include "r_local.h"
+ 
+ #include "doomstat.h"
++#include "demo_video.h"
++extern bool presto_crop_scene_columns;
++
+ #if PICO_DOOM
+ 
+ #include "picodoom.h"
+@@ -608,10 +611,20 @@ R_DrawVisSprite
+     pd_scale = spryscale;
+ #endif
+ 
++    int first = vis->x1;
++    int end = vis->x2 + 1;
++    const unsigned stride = PRESTO_FAST_VIEW && presto_crop_scene_columns ? 2u : 1u;
++    if (presto_crop_scene_columns) {
++        unsigned skip = demo_clip_samples(&first, &end, PRESTO_FAST_VIEW);
++        if (first >= end) return;
++        // A flipped sprite advances through its texture in reverse.
++        frac += skip * vis->xiscale;
++    }
++
+ #if USE_WHD
+     framedrawable_t *fd = lookup_patch(vis->patch);
+ #endif
+-    for (dc_x = vis->x1; dc_x <= vis->x2; dc_x++, frac += vis->xiscale) {
++    for (dc_x = first; dc_x < end; dc_x += stride, frac += stride * vis->xiscale) {
+         texturecolumn = frac >> FRACBITS;
+ #ifdef RANGECHECK
+         if (patch && (texturecolumn < 0 || texturecolumn >= patch_width(patch)))
+@@ -637,6 +650,10 @@ R_DrawVisSprite
  //  if it might be visible.
  //
  void R_ProjectSprite(mobj_t *thing) {
@@ -840,10 +1201,10 @@ index d293651..5c53f39 100644
  // Called when the console player is spawned on each level.
  void ST_Start (void);
 diff --git a/src/i_main.c b/src/i_main.c
-index 13fe30a..3b9104d 100644
+index 13fe30a..c1b83e5 100644
 --- a/src/i_main.c
 +++ b/src/i_main.c
-@@ -50,44 +50,18 @@
+@@ -50,44 +50,20 @@
  //
  
  void D_DoomMain (void);
@@ -852,11 +1213,13 @@ index 13fe30a..3b9104d 100644
 -#include "pico/binary_info.h"
 -bi_decl(bi_3pins_with_names(PICO_AUDIO_I2S_DATA_PIN, "I2S DIN", PICO_AUDIO_I2S_CLOCK_PIN_BASE, "I2S BCK", PICO_AUDIO_I2S_CLOCK_PIN_BASE+1, "I2S LRCK"));
 -#endif
++extern void presto_clock_init(void);
 +extern void presto_panel_init(void);
 +extern void presto_boot_stage(unsigned stage);
  
  int main(int argc, char **argv)
  {
++    presto_clock_init();
 +    presto_boot_stage(0);
 +    presto_panel_init();
      // save arguments
@@ -892,6 +1255,74 @@ index 13fe30a..3b9104d 100644
  #if LIB_PICO_STDIO
      stdio_init_all();
  #endif
+diff --git a/src/i_oplmusic.c b/src/i_oplmusic.c
+index d6a2914..937d63d 100644
+--- a/src/i_oplmusic.c
++++ b/src/i_oplmusic.c
+@@ -34,6 +34,9 @@
+ 
+ #include "opl.h"
+ #include "midifile.h"
++#if PRESTO_CHIPTUNE
++#include "chiptune.h"
++#endif
+ 
+ // #define OPL_MIDI_DEBUG
+ 
+@@ -844,12 +847,17 @@ static void ReplaceExistingVoiceDoom2(opl_channel_data_t *channel)
+ 
+ static unsigned int FrequencyForVoice(opl_voice_t *voice)
+ {
+-    genmidi_voice_t *gm_voice;
+     signed int freq_index;
+     unsigned int octave;
+     unsigned int sub_index;
+     signed int note;
+ 
++#if PRESTO_CHIPTUNE
++    // The OPL patch transpositions compensate for FM operator ratios.
++    // The chiptune instruments use the original MIDI pitch instead.
++    note = voice->key;
++#else
++    genmidi_voice_t *gm_voice;
+     note = voice->note;
+ 
+     // Apply note offset.
+@@ -862,6 +870,7 @@ static unsigned int FrequencyForVoice(opl_voice_t *voice)
+         note += (signed short) SHORT(gm_voice->base_note_offset);
+     }
+ 
++#endif
+     // Avoid possible overflow due to base note offset:
+ 
+     while (note < 0)
+@@ -986,6 +995,12 @@ static void VoiceKeyOn(opl_channel_data_t *channel,
+ 
+     // Program the voice with the instrument data:
+ 
++#if PRESTO_CHIPTUNE
++    if (channel == &channels[15])
++        chip_instrument(voice->index, 0, key);
++    else
++        chip_instrument(voice->index, instrument - main_instrs, 0);
++#endif
+     SetVoiceInstrument(voice, instrument, instrument_voice);
+ 
+     // Set the volume level.
+@@ -1047,7 +1062,13 @@ static void KeyOnEvent(opl_track_data_t *track, midi_event_t *event)
+         instrument = channel->instrument;
+     }
+ 
++#if PRESTO_CHIPTUNE
++    // Both FM layers would choose the same waveform. Save the second
++    // slot for a different note and keep drum levels consistent.
++    double_voice = false;
++#else
+     double_voice = (SHORT(instrument->flags) & GENMIDI_FLAG_2VOICE) != 0;
++#endif
+ 
+     switch (opl_drv_ver)
+     {
 diff --git a/src/m_controls.c b/src/m_controls.c
 index 176585f..7392e37 100644
 --- a/src/m_controls.c
@@ -905,31 +1336,177 @@ index 176585f..7392e37 100644
  
  // Map control keys:
  
+diff --git a/src/m_fixed.c b/src/m_fixed.c
+index b07ef9a..4df2e2d 100644
+--- a/src/m_fixed.c
++++ b/src/m_fixed.c
+@@ -31,6 +31,7 @@
+ 
+ // Fixme. __USE_C_FIXED__ or something.
+ 
++#if !PICO_BUILD || !defined(__ARM_ARCH_8M_MAIN__)
+ fixed_t
+ FixedMul
+ ( fixed_t	a,
+@@ -42,6 +43,7 @@ FixedMul
+     return FixedMulInline(a,b);
+ #endif
+ }
++#endif
+ 
+ 
+ 
+diff --git a/src/m_fixed.h b/src/m_fixed.h
+index 0da8cc1..4e7b319 100644
+--- a/src/m_fixed.h
++++ b/src/m_fixed.h
+@@ -37,7 +37,11 @@ typedef int fixed_t;
+ #if PICO_BUILD
+ #include <stdint.h>
+ static inline fixed_t FixedMulInline(fixed_t a, fixed_t b) {
+-#if PICO_ON_DEVICE
++#if defined(__ARM_ARCH_8M_MAIN__)
++    // Cortex-M33 has SMULL. Preserve product bits 16..47, including
++    // wraparound and the original rounding for negative products.
++    return (fixed_t)((uint64_t)((int64_t)a * b) >> FRACBITS);
++#elif PICO_ON_DEVICE
+     uint32_t tmp1, tmp2, tmp3;
+     __asm__ volatile (
+     ".syntax unified\n"
+@@ -64,7 +68,13 @@ static inline fixed_t FixedMulInline(fixed_t a, fixed_t b) {
+ #endif
+ }
+ #endif
++#if PICO_BUILD && defined(__ARM_ARCH_8M_MAIN__)
++static inline fixed_t FixedMul(fixed_t a, fixed_t b) {
++    return FixedMulInline(a, b);
++}
++#else
+ fixed_t FixedMul	(fixed_t a, fixed_t b);
++#endif
+ fixed_t FixedDiv	(fixed_t a, fixed_t b);
+ 
+ 
 diff --git a/src/pd_render.cpp b/src/pd_render.cpp
-index 3192d65..d41767b 100644
+index 3192d65..a140550 100644
 --- a/src/pd_render.cpp
 +++ b/src/pd_render.cpp
-@@ -1,3 +1,5 @@
+@@ -1,3 +1,9 @@
++#include <stdint.h>
++extern "C" void presto_wait_rows();
++extern "C" bool presto_scan_step();
++extern "C" uint8_t display_frame_index;
 +extern "C" void presto_trace_phase(unsigned phase);
 +extern "C" void presto_present(bool compose_menu, bool intermission, bool allow_worker);
  /*
   * Copyright (c) 20222 Graham Sanderson
   *
-@@ -8,6 +10,7 @@
+@@ -7,7 +13,15 @@
+ // This is a rationalization of pd_render into something which does the sort on insert, but without all the memory
  // chicanery we'll need from the final version
  
++// Compile the inline bit readers with the same optimization as their callers.
++#pragma GCC push_options
++#if PICO_ON_DEVICE
++#pragma GCC optimize("O3")
++#endif
++
  #include "picodoom.h"
 +#include "demo_video.h"
++#include "demo_column_cache.h"
  #include "pico/sem.h"
  #include "hardware/gpio.h"
  #include "pico/divider.h"
-@@ -762,7 +765,14 @@ static void push_down_x(int x, int new_index) {
+@@ -44,12 +58,12 @@ extern "C" {
+ //#define DEBUG_DECODER 1
+ //#define DEBUG_DECODER_BUFFERS 1
+ //#define DEBUG_COMPOSITE 1
+-// we wake up core1 during rendering whole rendering part of game loop.. during
+-// this time it can do sound updates (since the main core is clearly not)
++// Audio and drawing have explicit ownership. Core 0 waits for
++// core1_done before publishing the next job via core1_wake.
++static bool mix_audio;
+ semaphore_t core1_wake, core0_done, core1_done;
+ 
+ #if USE_CORE1_FOR_FLATS
+-semaphore_t core1_do_flats;
+ int16_t core1_fr_list;
+ #endif
+ #if USE_CORE1_FOR_REGULAR
+@@ -60,7 +74,6 @@ static int16_t sub_gamestate;
+ // todo look at using scratch RAM for local linked lists/buffers (we sort of have this with stack)
+ 
+ CU_REGISTER_DEBUG_PINS(flat_decode, patch_decode, full_render, render_thing, render_flat, start_end)
+-extern uint8_t restart_song_state;
+ 
+ //CU_SELECT_DEBUG_PINS(patch_decode)
+ //CU_SELECT_DEBUG_PINS(render_thing)
+@@ -88,20 +101,24 @@ extern "C" {
+ #include "w_wad.h"
+ #include "z_zone.h"
+ #include "doom/r_plane.h"
++#if PICO_ON_DEVICE
++#include "i_picosound.h"
++#endif
+ void I_UpdateSound(void);
+ }
+ void draw_cast_sprite(int sprite_lump);
+-#pragma GCC push_options
+-#if PICO_ON_DEVICE
+-#pragma GCC optimize("O3")
+-#endif
+ 
+ wipestate_t wipestate;
+ static uint8_t post_wipecount;
+ 
+ // todo these are only needed temporarily, so stack or "tmp buffer"
+ static uint16_t flat_decoder_buf[WHD_FLAT_DECODER_MAX_SIZE];
+-static uint8_t flat_decoder_tmp[WHD_FLAT_DECODER_MAX_SIZE];
++// After floors, core 1 reuses this space for patch decoding. A C3
++// codebook can use three bytes for each of 256 colors and seven deltas.
++static constexpr unsigned patch_scratch_bytes = 256 * WHD_MAX_COL_UNIQUE_PATCHES;
++static_assert(patch_scratch_bytes >= 3 * (256 + 7), "C3 decoder scratch");
++static_assert(patch_scratch_bytes >= WHD_FLAT_DECODER_MAX_SIZE, "flat decoder scratch");
++static uint8_t flat_decoder_tmp[patch_scratch_bytes];
+ #define PATCH_DECODER_HASH_SIZE 128
+ static_assert(__builtin_popcount(PATCH_DECODER_HASH_SIZE)==1, "");
+ static int16_t patch_hash_offsets[PATCH_DECODER_HASH_SIZE];
+@@ -110,7 +127,7 @@ static uint16_t patch_decoder_circular_buf[PATCH_DECODER_CIRCULAR_BUFFER_SIZE];
+ static uint16_t patch_decoder_circular_buf_write_pos;
+ static uint16_t patch_decoder_circular_buf_write_limit;
+ // this is used when decoding decoders, but also as a cache for up to 4 decoder tables (each of which are 256 bytes big)
+-static uint8_t patch_decoder_tmp[256 * WHD_MAX_COL_UNIQUE_PATCHES];
++static uint8_t patch_decoder_tmp[patch_scratch_bytes];
+ // which patch decoder table (or 0 if none) is stored in each of the 256 byte areas in patch_decoder_tmp
+ static uint16_t patch_decoder_tmp_table_patch_numbers[WHD_MAX_COL_UNIQUE_PATCHES];
+ // in case we max out columns during regular rendering, we will be left with gaps in the screen
+@@ -266,19 +283,6 @@ static_assert(sizeof(pd_column) == sizeof(flat_run) * 2, ""); // we pack two int
+ static __aligned(4) int16_t column_heads[SCREENWIDTH * 2];
+ #define fuzzy_column_heads (&column_heads[SCREENWIDTH])
+ 
+-static void SafeUpdateSound() {
+-    boolean save = false;
+-    if (get_core_num()) {
+-        save = interp_in_use;
+-        // setting this causes the scanline code to save/restore the interp settings
+-        interp_in_use = true;
+-    }
+-    I_UpdateSound();
+-    if (get_core_num()) {
+-        interp_in_use = save;
+-    }
+-}
+-
+ static bool column_is_psprite(const pd_column &c) {
+     return c.scale == 0;
+ }
+@@ -762,7 +766,14 @@ static void push_down_x(int x, int new_index) {
  #endif
  }
  
 +extern "C" { bool presto_crop_scene_columns; }
-+static inline bool outside_scene(int x) {
-+    return presto_crop_scene_columns && (unsigned)(x - demo_scene_left) >= demo_scene_width;
++static inline int render_column_x(int x) {
++    return demo_scene_column(x, presto_crop_scene_columns, PRESTO_FAST_VIEW);
 +}
 +
  void pd_begin_frame() {
@@ -938,31 +1515,594 @@ index 3192d65..d41767b 100644
      DEBUG_PINS_SET(start_end, 1);
      if (gamestate == GS_LEVEL) {
  //        render_frame_index ^= 1;
-@@ -848,6 +858,7 @@ void pd_add_span() {
+@@ -771,8 +782,6 @@ void pd_begin_frame() {
+ #if 0 && !PICO_ON_DEVICE
+     printf("BEGIN FRAME %d rfb %p\n", render_frame_index, render_frame_buffer);
+ #endif
+-    sem_release(&core1_wake);
+-
+     reset_framedrawables();
+ #if !PICO_ON_DEVICE
+     textures.clear();
+@@ -815,6 +824,18 @@ static void interp_init() {
+ #endif
+ }
+ 
++#if PICO_RP2350
++// Only the two rendering cores use this gap. The heap uses 16-bit word
++// offsets and ends just below it. The patch lists live above it.
++constexpr uintptr_t zone_end = SHORTPTR_BASE + 0x40000u;
++constexpr size_t lighting_bytes = (NUMCOLORMAPS + 2) * 256;
++constexpr uintptr_t lists = SRAM_SCRATCH_X_BASE - 0xc00u;
++constexpr uintptr_t columns_base = zone_end + lighting_bytes;
++static_assert(columns_base + 2 * sizeof(demo_column_cache) <= lists,
++              "overlapping render buffers");
++static demo_column_cache *const column_banks = (demo_column_cache *)columns_base;
++#endif
++
+ void pd_init() {
+     sem_init(&core1_wake, 0, 1);
+     sem_init(&core0_done, 0, 1);
+@@ -824,17 +845,18 @@ void pd_init() {
+ #if !PICO_RP2350
+     vpatchlists = (vpatchlists_t *)(USBCTRL_DPRAM_BASE + 0x400);
+ #else
+-    static_assert(SRAM_SCRATCH_X_BASE - 0xc00 >= SHORTPTR_BASE + 0x4000, ""); // avoid potential heap locations
+-    vpatchlists = (vpatchlists_t *)(SRAM_SCRATCH_X_BASE - 0xc00);
++    memset(column_banks, 0, 2 * sizeof(demo_column_cache));
++    vpatchlists = (vpatchlists_t *)lists;
++    if (colormaps && W_LumpLength(W_GetNumForName("COLORMAP")) == lighting_bytes) {
++        memcpy((void *)zone_end, colormaps, lighting_bytes);
++        colormaps = (const lighttable_t *)zone_end;
++    }
+ #endif
+ #else
+     vpatchlists = (vpatchlists_t*)malloc(sizeof(vpatchlists_t));
+ #endif
+     vpatchlists->framebuffer->header.max = count_of(vpatchlists->framebuffer);
+     vpatchlists->overlays[0]->header.max = vpatchlists->overlays[1]->header.max = count_of(vpatchlists->overlays[0]);
+-#if USE_CORE1_FOR_FLATS
+-    sem_init(&core1_do_flats, 0, 1);
+-#endif
+ #if USE_CORE1_FOR_REGULAR
+     sem_init(&core1_do_regular, 0, 1);
+ #endif
+@@ -848,6 +870,8 @@ void pd_add_span() {
  #define FORCE_ISCALE 1
  
  void pd_add_column(pd_column_type type) {
-+    if (outside_scene(dc_x)) return;
++    int x = render_column_x(dc_x);
++    if (x < 0) return;
      // --- VALIDATION AND CLAMPING
      int count = dc_yh - dc_yl;
      if (count < 0)
-@@ -955,6 +966,7 @@ void pd_add_column(pd_column_type type) {
+@@ -876,7 +900,7 @@ void pd_add_column(pd_column_type type) {
+     // --------
+ 
+     // todo it would be nice to defer filling this in in case we are entirely clipped - let's get some stats on that
+-    int rc_index = alloc_pd_column(dc_x);
++    int rc_index = alloc_pd_column(x);
+     if (rc_index < 0) return;
+     render_cols[rc_index].yl = dc_yl;
+     render_cols[rc_index].yh = dc_yh;
+@@ -911,7 +935,7 @@ void pd_add_column(pd_column_type type) {
+         textures.insert(dc_source.real_id);
+     }
+ #endif
+-    push_down_x(dc_x, rc_index);
++    push_down_x(x, rc_index);
+ 
+ #if SHOW_COLUMN_STATS
+     fixed_t frac;
+@@ -955,6 +979,8 @@ void pd_add_column(pd_column_type type) {
  }
  
  void pd_add_masked_columns(uint8_t *ys, int seg_count) {
-+    if (outside_scene(dc_x)) return;
++    int x = render_column_x(dc_x);
++    if (x < 0) return;
      // --- VALIDATION AND CLAMPING
      fixed_t iscale;
  #if FORCE_ISCALE
-@@ -1090,6 +1102,7 @@ static int lightlevel(int visplane) {
+@@ -972,7 +998,7 @@ void pd_add_masked_columns(uint8_t *ys, int seg_count) {
+     // --------
+ 
+     // todo it would be nice to defer filling this in in case we are entirely clipped - let's get some stats on that
+-    int rc_index = alloc_pd_column(dc_x);
++    int rc_index = alloc_pd_column(x);
+     if (rc_index < 0) return;
+     render_cols[rc_index].yl = ys[0];
+     render_cols[rc_index].yh = ys[1];
+@@ -1018,7 +1044,7 @@ void pd_add_masked_columns(uint8_t *ys, int seg_count) {
+     render_cols[rc_index].texturemid = DOWN_SHIFT(texturemid);
+     int first_index = rc_index;
+     for (int i = 1; i < seg_count; i++) {
+-        int new_rc_index = alloc_pd_column(dc_x);
++        int new_rc_index = alloc_pd_column(x);
+         if (new_rc_index < 0) break;
+         render_cols[new_rc_index] = render_cols[rc_index];
+         render_cols[rc_index].next = new_rc_index;
+@@ -1034,9 +1060,9 @@ void pd_add_masked_columns(uint8_t *ys, int seg_count) {
+     }
+     render_cols[rc_index].next = -1;
+     if (dc_colormap_index < 0) {
+-        push_down_x_fuzzy(dc_x, first_index);
++        push_down_x_fuzzy(x, first_index);
+     } else {
+-        push_down_x(dc_x, first_index);
++        push_down_x(x, first_index);
+     }
+ 
+ #if SHOW_COLUMN_STATS
+@@ -1090,6 +1116,8 @@ static int lightlevel(int visplane) {
  }
  
  void pd_add_plane_column(int x, int yl, int yh, fixed_t scale, int floor, int fd_num) {
-+    if (outside_scene(x)) return;
++    x = render_column_x(x);
++    if (x < 0) return;
      int rc_index = alloc_pd_column(x);
      if (rc_index < 0) return;
      int iscale = hw_divider_u32_quotient_inlined(0xffffffff, pd_scale);
-@@ -2793,7 +2806,9 @@ void pd_end_frame(int wipe_start) {
+@@ -1264,6 +1292,7 @@ static uint8_t *decode_flat_to_slot(int cache_slot, int picnum) {
+ }
+ 
+ static void flush_visplanes(int8_t *flatnum_next, int numvisplanes) {
++    const bool fast = PRESTO_FAST_VIEW && presto_crop_scene_columns;
+ //    printf("FRAME %d %d\n", pd_frame, numvisplanes);
+     angle_t angle = (viewangle + x_to_viewangle(0)) >> ANGLETOFINESHIFT;
+     fixed_t viewcosangle = finecosine(angle);
+@@ -1288,12 +1317,6 @@ static void flush_visplanes(int8_t *flatnum_next, int numvisplanes) {
+                 }
+             }
+             if (any) {
+-#if PICO_ON_DEVICE
+-                restart_song_state |= 1; // we may not restart a song during this call because it may blow the stack
+-                SafeUpdateSound();
+-                restart_song_state &= ~1;
+-                interp_init();
+-#endif
+ #if 0
+                 source = (const uint8_t *) W_CacheLumpNum(firstflat + picnum, PU_STATIC);
+ #else
+@@ -1337,10 +1360,6 @@ static void flush_visplanes(int8_t *flatnum_next, int numvisplanes) {
+                     fixed_t ystep;
+                     fixed_t xfrac;
+                     fixed_t yfrac;
+-#if !USE_INTERP
+-                    uint32_t step;
+-                    uint32_t position;
+-#endif
+                     for (int16_t fr = visplane_heads[vp]; fr != -1; fr = flat_runs[fr].next) {
+                         int delta;
+                         if (flat_runs[fr].y != last_y) {
+@@ -1393,25 +1412,17 @@ static void flush_visplanes(int8_t *flatnum_next, int numvisplanes) {
+ #pragma GCC diagnostic push
+ #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+ 
+-#if USE_INTERP
+-                        uint32_t position = ((yfrac << 10) & 0xffff0000)
++                        uint32_t position = (((uint32_t)yfrac << 10) & 0xffff0000)
+                                             | ((xfrac >> 6) & 0x0000ffff);
+-                        uint32_t step = ((ystep << 10) & 0xffff0000)
++                        uint32_t step = (((uint32_t)ystep << 10) & 0xffff0000)
+                                         | ((xstep >> 6) & 0x0000ffff);
++                        position = demo_span_start(position, step, delta, fast);
++                        if (fast) step *= 2u;
++#if USE_INTERP
+                         span_interp->accum[0] = position;
+                         span_interp->base[0] = step;
+-#else
+-                        position = ((yfrac << 10) & 0xffff0000)
+-                                | ((xfrac >> 6) & 0x0000ffff);
+-                        step = ((ystep << 10) & 0xffff0000)
+-                                | ((xstep >> 6) & 0x0000ffff);
+ #endif
+ #pragma GCC diagnostic pop
+-#if USE_INTERP
+-                        span_interp->add_raw[0] = delta * span_interp->base[0];
+-#else
+-                        position += delta * step;
+-#endif
+                         //            printf("partial\n");
+                         uint8_t *p = render_frame_buffer + flat_runs[fr].y * SCREENWIDTH + flat_runs[fr].x_start;
+                         uint8_t *p_end = p + flat_runs[fr].x_end - flat_runs[fr].x_start;
+@@ -1442,40 +1453,31 @@ static void flush_visplanes(int8_t *flatnum_next, int numvisplanes) {
+     }
+ }
+ 
+-static void draw_visplanes(int16_t fr_list) {
+-    if (!lastvisplane) return;
+-    int numvisplanes = lastvisplane - visplanes;
+-
++static void index_visplanes(int numvisplanes) {
+     memset(visplane_heads, -1, numvisplanes * sizeof(visplane_heads[0]));
+     memset(flatnum_first, -1, sizeof(flatnum_first));
+-    memset(flatnum_next, -1,  numvisplanes * sizeof(flatnum_next[0]));
+     for (int i = 0; i < numvisplanes; i++) {
+         static_assert(sizeof(visplanes[i].picnum) == 1, "");
+         uint8_t picnum = translate_picnum(visplanes[i].picnum);
+         flatnum_next[i] = flatnum_first[picnum];
+         flatnum_first[picnum] = (int8_t) i;
+     }
+-#if USE_INTERP
+-    // - visplanes -
+-// todo only necessary on audio core
+-    interp_config c = interp_default_config();
+-    interp_config_set_add_raw(&c, true);
+-    interp_config_set_shift(&c, 4);
+-    interp_config_set_mask(&c, 6, 11);
+-    interp_set_config(span_interp, 0, &c);
++}
+ 
+-    c = interp_default_config();
+-    interp_config_set_cross_input(&c, true);
+-    interp_config_set_shift(&c, 26);
+-    interp_config_set_mask(&c, 0, 5);
+-    interp_set_config(span_interp, 1, &c);
+-#endif
++static void draw_visplanes(int16_t fr_list) {
++    if (!lastvisplane || fr_list == -1) return;
++    int numvisplanes = lastvisplane - visplanes;
++    index_visplanes(numvisplanes);
++    // The mixer may have used both interpolators since the previous frame.
++    interp_init();
+ 
+     // first sort by visplane
+     int16_t fr_pos = fr_list;
++    const unsigned row_bytes = PRESTO_FAST_VIEW && presto_crop_scene_columns
++        ? (demo_fast_width + 7) / 8 : SCREENWIDTH / 8;
+     for (int y = 0; y < viewheight; y++) {
+         uint8_t *vp = &visplane_bit[y * (SCREENWIDTH / 8)];
+-        uint8_t *vp_end = vp + SCREENWIDTH / 8;
++        uint8_t *vp_end = vp + row_bytes;
+         uint bit = 0;
+         uint8_t *p0 = &render_frame_buffer[y * SCREENWIDTH];
+         uint8_t *p = p0;
+@@ -1489,8 +1491,10 @@ static void draw_visplanes(int16_t fr_list) {
+                 bit = 0;
+                 continue;
+             }
+-            // new span starts within the 8 pixels
+-            while (!(*vp & (1u << bit))) bit++, p++; // todo ctz table?
++            // Lower bits have been consumed and zero was checked above.
++            unsigned first = __builtin_ctz((unsigned)*vp);
++            p += first - bit;
++            bit = first;
+ //            printf("skipped ot y %d, x %d + %d plane=%d\n", y, (int)(vp- &visplane_bit[y * (SCREENWIDTH / 8)]), bit, *p);
+             assert(bit < 8);
+             assert(*p != 255);
+@@ -1500,14 +1504,14 @@ static void draw_visplanes(int16_t fr_list) {
+ //                printf("WAHAHF x=%d y=%d %d %d *vp %02x bit %d %p\n", x_start, y, plane_num, numvisplanes, *vp, bit, p);
+ //            }
+             assert(plane_num < numvisplanes);
+-            while (bit < 8 && *p == plane_num && *vp & (1u << bit)) {
++            while (bit < 8 && (*vp & (1u << bit)) && *p == plane_num) {
+                 p++;
+                 bit++;
+             }
+             if (bit == 8) {
+                 vp++;
+                 bit = 0;
+-                if (*vp == 255 && *p == plane_num) {
++                if (vp < vp_end && *vp == 255 && *p == plane_num) {
+                     uint fourx = plane_num * 0x1010101;
+                     assert(!(((uintptr_t) p) & 0x3));
+                     while (vp < vp_end && *vp == 255 && ((uint32_t *) p)[0] == fourx && ((uint32_t *) p)[1] == fourx) {
+@@ -1516,7 +1520,7 @@ static void draw_visplanes(int16_t fr_list) {
+                     }
+                 }
+                 if (vp < vp_end) {
+-                    while (bit < 8 && *p == plane_num && *vp & (1u << bit)) {
++                    while (bit < 8 && (*vp & (1u << bit)) && *p == plane_num) {
+                         p++;
+                         bit++;
+                     }
+@@ -1527,10 +1531,23 @@ static void draw_visplanes(int16_t fr_list) {
+                 *vp &= ~((1u << bit) - 1);
+             }
+             if (fr_pos == -1) {
++                // A tall, narrow plane can need more horizontal runs than
++                // the two slots recycled per source column. The run chains
++                // now own every slot, and flushing consumes the flat index.
++                // Rebuild both before storing this span, even mid-row.
+                 flush_visplanes(flatnum_next, numvisplanes);
+-                memset(visplane_heads, -1, MAXVISPLANES * 2);
+-                fr_pos = fr_list;
+-                break;
++                for (int plane = 0; plane < numvisplanes; ++plane) {
++                    int16_t run = visplane_heads[plane];
++                    while (run != -1) {
++                        int16_t next = flat_runs[run].next;
++                        flat_runs[run].next = fr_pos;
++                        fr_pos = run;
++                        run = next;
++                    }
++                }
++                assert(fr_pos >= 0);
++                fr_list = fr_pos;
++                index_visplanes(numvisplanes);
+             }
+             auto &fr = flat_runs[fr_pos];
+             fr.x_start = x_start;
+@@ -1637,7 +1654,8 @@ static void get_patch_decoder(int patch_num, patch_decode_info* pdis, int pdi_po
+     auto& pdi = pdis[pdi_pos];
+     pdi.patch = (patch_t *) W_CacheLumpNum(patch_num, PU_CACHE);
+     bool simple_path = get_core_num();
+-    int offset_or_inverse_slot = patch_offset_or_inverse_slot(patch_num);
++    // Core 1 builds a private decoder. Only core 0 may read its mutable hash.
++    int offset_or_inverse_slot = simple_path ? -1 : patch_offset_or_inverse_slot(patch_num);
+     uint data_index = 3 + patch_has_extra(pdi.patch);
+     if (!simple_path && offset_or_inverse_slot >= 0) {
+         data_index += ((uint8_t *) pdi.patch)[data_index * 2]; // skip over decoder metadata
+@@ -1657,6 +1675,7 @@ static void get_patch_decoder(int patch_num, patch_decode_info* pdis, int pdi_po
+         uint16_t *pos;
+         patch_hash_entry_header *header;
+         if (simple_path) {
++            hard_assert((unsigned)space_needed <= count_of(flat_decoder_buf));
+             pos = flat_decoder_buf;
+             header = (patch_hash_entry_header*)pos;
+         } else {
+@@ -1712,10 +1731,7 @@ static void get_patch_decoder(int patch_num, patch_decode_info* pdis, int pdi_po
+         th_bit_input bi;
+         th_bit_input_init(&bi, (const uint8_t *) sourcez);
+         header->encoding = th_read_bits(&bi, 1);
+-        // todo make this correct for each core
+-#define effective_decoder_buf_size sizeof(patch_decoder_tmp)
+-        static_assert(effective_decoder_buf_size <= count_of(patch_decoder_tmp), "");
+-        //static_assert(effective_decoder_buf_size <= count_of(flat_decoder_tmp), "");
++        constexpr unsigned effective_decoder_buf_size = patch_scratch_bytes;
+         uint8_t *decoder_tmp = simple_path ? flat_decoder_tmp : patch_decoder_tmp;
+         int decoder_tmp_use_estimate; // this is a very ugly hack, but saves us polluting the decoder stuff since none of the other users care
+         switch (header->encoding) {
+@@ -1744,8 +1760,8 @@ static void get_patch_decoder(int patch_num, patch_decode_info* pdis, int pdi_po
+                 assert(false);
+         }
+         assert(pos - pdi.decoder <= space_needed  - PATCH_HASH_ENTRY_HEADER_HWORDS);
+-        assert(pos <= patch_decoder_circular_buf + patch_decoder_circular_buf_write_limit);
+         if (!simple_path) {
++            assert(pos <= patch_decoder_circular_buf + patch_decoder_circular_buf_write_limit);
+             // we may have trashed some of our decoder tmp tables
+             patch_decoder_tmp_table_patch_numbers[0] = 0;
+             if (decoder_tmp_use_estimate > 256) {
+@@ -1811,20 +1827,20 @@ static void draw_patch_columns(int patch_num, int patch_head, int16_t *col_heads
+             j = c.next;
+         }
+     }
+-    patch_decode_info pdi;
+-    get_patch_decoder(patch_num, &pdi);
+-    assert(pdi.w <= WHD_PATCH_MAX_WIDTH);
+-    // moved these to the caller because not enough stack on core 1, core 0 can use a fixed 256 size since it seems to have enough stack (it isn't calling audio from here)
+-//    int16_t col_heads[pdi.w];
+-//    uint8_t col_height[pdi.w];
+-    memset(col_heads, -1, pdi.w * 2);
++    // A patch made entirely of cached columns needs only its WHD header.
++    // In particular, avoid rebuilding the private decoder on core 1.
++    const patch_t *patch = (const patch_t *) W_CacheLumpNum(patch_num, PU_CACHE);
++    const int width = patch_width(patch);
++    assert(width > 0 && width <= WHD_PATCH_MAX_WIDTH);
++    memset(col_heads, -1, width * sizeof(*col_heads));
+     int i = patch_head;
+     assert(i != -1);
+-    int h = patch_height(pdi.patch);
++    int h = patch_height(patch);
++    const bool opaque = patch_fully_opaque(patch);
+     do {
+         auto &c = render_cols[i & 0x7fffu];
+         uint col = FROM_COL_HI_LO(c.col_hi, c.col_lo);
+-        assert(col < pdi.w);
++        assert(col < (unsigned)width);
+         int16_t tmp = col_heads[col];
+         col_heads[col] = (int16_t)i;
+         i = c.next;
+@@ -1838,74 +1854,75 @@ static void draw_patch_columns(int patch_num, int patch_head, int16_t *col_heads
+         if (!fracstep) fracstep = 0x10000;
+         fixed_t start = (texturemid + (c.yl - centery) * fracstep) >> FRACBITS;
+         fixed_t end = (texturemid + (c.yh - centery) * fracstep) >> FRACBITS;
+-        if (start < -1) {
+-//            printf("Awooga\n");
+-            end = 128; // todo gate on texture only (it should not happen otherwise)
+-        }
+-//        printf("tm %08x fracstep %08x yl %d yh %d centery %d flan %08x end %d\n", texturemid, fracstep, c.yl, c.yh, centery, (texturemid + (c.yh - centery) * fracstep), end);
+-        if (end < 0) end = 0;
+-//        assert(end >= 0 && end < 256);
+-        if (end >= h) end = h-1;
++        end = demo_column_last(start, end, h, opaque);
+         if (tmp == -1 || end > col_height[col]) col_height[col] = (uint8_t)end;
+     } while (i != -1);
+ 
+-    const uint16_t *col_offsets = pdi.col_offsets;
+-    const uint8_t *patch_decoder_table = get_patch_decoder_table(patch_num, pdi.decoder);
+-    for(int col = 0; col < pdi.w; col++) {
++    patch_decode_info pdi = {};
++    const uint8_t *patch_decoder_table = nullptr;
++#if PICO_RP2350
++    // Keep translated, tall and non-standard patches on the original path.
++    const bool cacheable = h > 0 && (h < demo_column_height || (h == demo_column_height && opaque));
++    demo_column_cache *bank = !translated && cacheable && patch_num > 0 && patch_num <= UINT16_MAX
++        ? column_banks + get_core_num() : nullptr;
++#endif
++    for(int col = 0; col < width; col++) {
+         i = col_heads[col];
+-        if (!(col & 63) && get_core_num()) {
+-            restart_song_state |= 1; // we may not restart a song during this call because it may blow the stack
+-            SafeUpdateSound();
+-            restart_song_state &= ~1;
+-        }
+         if (i != -1) {
+-            uint16_t col_offset = col_offsets[col];
+-            if (0xff == (col_offset >> 8)) {
+-                assert((col_offset&0xff)<pdi.w);
+-                col_offset = col_offsets[col_offset & 0xff];
+-            }
+-            uint8_t pixels[257];
+-            th_bit_input bi;
+-            if (patch_byte_addressed(pdi.patch)) {
+-                th_bit_input_init(&bi, pdi.patch + pdi.data_index + col_offset); // todo read off end potential
+-            } else {
+-                th_bit_input_init_bit_offset(&bi, pdi.patch + pdi.data_index, col_offset); // todo read off end potential
+-            }
+-            if (!pdi.header.encoding) {
+-                for (int j = 0; j <= col_height[col]; j++) {
+-                    pixels[j] = th_decode_table_special(pdi.decoder, patch_decoder_table, &bi);
++            uint8_t scratch[257];
++            uint8_t *pixels = scratch;
++#if PICO_RP2350
++            if (!bank || !demo_column_lookup(bank, patch_num, col, col_height[col], &pixels))
++#endif
++            {
++                if (!patch_decoder_table) {
++                    get_patch_decoder(patch_num, &pdi);
++                    patch_decoder_table = get_patch_decoder_table(patch_num, pdi.decoder);
+                 }
+-            } else {
+-                for (int j = 0; j <= col_height[col]; j++) {
+-//                    uint16_t p = th_decode_16(rp_decoder, &bi);
+-                    uint16_t p = th_decode_table_special_16(pdi.decoder, patch_decoder_table, &bi);
+-                    if (p < 256) {
+-                        pixels[j] = p;
+-                    } else {
+-                        int prev = j - 1;
+-                        assert(prev>=0);
+-                        assert(1 == p >> 8);
+-                        p &= 0xff;
+-                        assert(p<7);
+-                        pixels[j] = pixels[prev] + p - 3;
++                const uint16_t *col_offsets = pdi.col_offsets;
++                uint16_t col_offset = col_offsets[col];
++                if (0xff == (col_offset >> 8)) {
++                    assert((col_offset&0xff)<pdi.w);
++                    col_offset = col_offsets[col_offset & 0xff];
++                }
++                th_bit_input bi;
++                if (patch_byte_addressed(pdi.patch)) {
++                    th_bit_input_init(&bi, pdi.patch + pdi.data_index + col_offset); // todo read off end potential
++                } else {
++                    th_bit_input_init_bit_offset(&bi, pdi.patch + pdi.data_index, col_offset); // todo read off end potential
++                }
++                if (!pdi.header.encoding) {
++                    for (int j = 0; j <= col_height[col]; j++) {
++                        pixels[j] = th_decode_table_special(pdi.decoder, patch_decoder_table, &bi);
++                    }
++                } else {
++                    for (int j = 0; j <= col_height[col]; j++) {
++                        uint16_t p = th_decode_table_special_16(pdi.decoder, patch_decoder_table, &bi);
++                        if (p < 256) {
++                            pixels[j] = p;
++                        } else {
++                            int prev = j - 1;
++                            assert(prev>=0);
++                            assert(1 == p >> 8);
++                            p &= 0xff;
++                            assert(p<7);
++                            pixels[j] = pixels[prev] + p - 3;
++                        }
+                     }
+                 }
+-            }
+ #if USE_PICO_NET
+-            // bit of a waste of time mostly. would be cheaper to change the decoder tables, but then again
+-            // that is a lot of dealing with polluting caches, so unless this causes marked slowdown, go with this
+-            if (translated) {
+-                int base = 0x80 - translated * 0x20;
+-                for (int j = 0; j <= col_height[col]; j++) {
+-                    if ((pixels[j] >> 4) == 7) {
+-                        pixels[j] = base + (pixels[j]&0xf);
++                // bit of a waste of time mostly. would be cheaper to change the decoder tables, but then again
++                // that is a lot of dealing with polluting caches, so unless this causes marked slowdown, go with this
++                if (translated) {
++                    int base = 0x80 - translated * 0x20;
++                    for (int j = 0; j <= col_height[col]; j++) {
++                        if ((pixels[j] >> 4) == 7) {
++                            pixels[j] = base + (pixels[j]&0xf);
++                        }
+                     }
+                 }
+-            }
+ #endif
+-            if (h < 127) {
+-                pixels[127] = pixels[0];
+-                pixels[h] = pixels[h-1];
++                demo_column_pad(pixels, col_height[col], h);
+             }
+ 
+             if (fixedcolormap || patch_num == skytexture_patch) {
+@@ -2188,8 +2205,7 @@ static void draw_composite_columns(int texture_num, int tex_head) {
+                                     uint8_t prev_pixel;
+     #pragma GCC diagnostic pop
+                                     for (int j = 0; j < run.src_offset; j++) {
+-                                        //                    uint16_t p = th_decode_16(rp_decoder, &bi);
+-                                        uint16_t p = th_decode_table_special_16(pdi.decoder, patch_decoder_table, &bi);
++                                                                            uint16_t p = th_decode_table_special_16(pdi.decoder, patch_decoder_table, &bi);
+                                         if (p < 256) {
+                                             prev_pixel = p;
+                                         } else {
+@@ -2199,8 +2215,7 @@ static void draw_composite_columns(int texture_num, int tex_head) {
+                                         }
+                                     }
+                                     for (int j = 0; j < run.count; j++) {
+-                                        //                    uint16_t p = th_decode_16(rp_decoder, &bi);
+-                                        uint16_t p = th_decode_table_special_16(pdi.decoder, patch_decoder_table, &bi);
++                                                                            uint16_t p = th_decode_table_special_16(pdi.decoder, patch_decoder_table, &bi);
+                                         if (p < 256) {
+                                             lp[j] = p;
+                                         } else {
+@@ -2457,6 +2472,7 @@ static void draw_splash(int patch_num, int top, int bottom, uint8_t *dest, int s
+ extern "C" int M_Random();
+ 
+ void maybe_draw_single_screen(int patch_num) {
++    presto_wait_rows();
+     if (sub_gamestate == 0) {
+         next_video_type = VIDEO_TYPE_SINGLE;
+         draw_splash(patch_num, 0, MAIN_VIEWHEIGHT, frame_buffer[render_frame_index]);
+@@ -2469,6 +2485,7 @@ void maybe_draw_single_screen(int patch_num) {
+ }
+ 
+ void draw_stbar_on_framebuffer(int frame, boolean refresh) {
++    presto_wait_rows();
+     V_BeginPatchList(vpatchlists->framebuffer);
+     // we call ST_drawwidgets directly as we don't want to mess with palette stuff (we call this during startup when not initialized)
+ //    ST_Drawer(false, refresh);
+@@ -2481,6 +2498,7 @@ void draw_stbar_on_framebuffer(int frame, boolean refresh) {
+ }
+ 
+ static void draw_framebuffer_patches_fullscreen() {
++    presto_wait_rows();
+     V_RestoreBuffer();
+     vpatch_clip_bottom = MAIN_VIEWHEIGHT;
+     V_DrawPatchList(vpatchlists->framebuffer);
+@@ -2494,6 +2512,7 @@ static void draw_framebuffer_patches_fullscreen() {
+ }
+ 
+ void draw_fullscreen_background(int top, int bottom) {
++    presto_wait_rows();
+     assert(top < bottom);
+     assert((top < MAIN_VIEWHEIGHT && bottom <= MAIN_VIEWHEIGHT) ||
+            (top >= MAIN_VIEWHEIGHT && bottom > MAIN_VIEWHEIGHT));
+@@ -2619,6 +2638,9 @@ void pd_end_frame(int wipe_start) {
+         // we expect all the rendering code to be a no-op
+         assert(render_col_count == 0);
+     }
++    // Only the other indexed scene is free during an active panel copy.
++    if (render_frame_index == display_frame_index || wipe_start || wipestate ||
++        showing_help || gamestate != GS_LEVEL) presto_wait_rows();
+     render_frame_buffer = frame_buffer[render_frame_index];
+ #if 0 && !PICO_ON_DEVICE
+     printf("END FRAME %d %p ws %d cols %d\n", render_frame_index, render_frame_buffer, wipe_start, render_col_count);
+@@ -2778,7 +2800,7 @@ void pd_end_frame(int wipe_start) {
+     draw_visplanes(fr_list);
+ #else
+     core1_fr_list = fr_list;
+-    sem_release(&core1_do_flats);
++    sem_release(&core1_wake);
+ #endif
+     re_sort_regular_columns_by_fd_num();
+ #if USE_CORE1_FOR_REGULAR
+@@ -2787,13 +2809,14 @@ void pd_end_frame(int wipe_start) {
+     draw_regular_columns(0);
+ #if !DEMO1_ONLY
+     if (gamestate == GS_FINALE && finalestage == F_STAGE_CAST && !wipestate) {
+-        // note we do this before core0_done so core1 is still playing music
+         int sprite_lump = F_CastSprite();
+         draw_cast_sprite(sprite_lump);
      }
  #endif
      sem_release(&core0_done);
@@ -972,7 +2112,7 @@ index 3192d65..d41767b 100644
      draw_fuzz_columns();
      DEBUG_PINS_CLR(full_render, 1);
      NetUpdate();
-@@ -2811,8 +2826,12 @@ void pd_end_frame(int wipe_start) {
+@@ -2811,8 +2834,17 @@ void pd_end_frame(int wipe_start) {
  //                if (!gametic)
  //                    break;
                  if (!wipestate) {
@@ -980,13 +2120,18 @@ index 3192d65..d41767b 100644
 +                    if (automapactive) {
                          AM_Drawer();
 +                    } else {
-+                        for (unsigned y = 0; y < MAIN_VIEWHEIGHT; ++y)
-+                            demo_square_scene_row(render_frame_buffer + y * SCREENWIDTH);
++                        for (unsigned y = 0; y < MAIN_VIEWHEIGHT; ++y) {
++                            uint8_t *row = render_frame_buffer + y * SCREENWIDTH;
++                            if (PRESTO_FAST_VIEW && presto_crop_scene_columns)
++                                demo_fast_scene_row(row);
++                            else
++                                demo_square_scene_row(row);
++                        }
 +                    }
                      // goes into overlay set above
                      ST_Drawer(false, !pre_wipe_state);
                      sub_gamestate = 0;
-@@ -2936,13 +2955,15 @@ void pd_end_frame(int wipe_start) {
+@@ -2936,13 +2968,15 @@ void pd_end_frame(int wipe_start) {
          F_CastDrawer(); // just draw the text
      }
  #endif
@@ -1004,7 +2149,7 @@ index 3192d65..d41767b 100644
      if (pre_wipe_state == PRE_WIPE_EXTRA_FRAME_NEEDED) {
          pre_wipe_state = PRE_WIPE_EXTRA_FRAME_DONE;
      }
-@@ -2959,12 +2980,41 @@ void pd_end_frame(int wipe_start) {
+@@ -2959,39 +2993,83 @@ void pd_end_frame(int wipe_start) {
      printf("GS %d vt %d fi %d\n", gamestate, next_video_type, next_frame_index);
  #endif
      sem_release(&render_frame_ready);
@@ -1013,40 +2158,95 @@ index 3192d65..d41767b 100644
      DEBUG_PINS_CLR(start_end, 2);
  }
  
-+// Submitted only after the renderer joins core 1. The semaphores publish
-+// the immutable inputs and fence the panel writes before the next frame.
-+static struct {
-+    unsigned count;
-+    uint16_t *panel;
-+    const uint8_t *frame;
-+    const uint16_t *palette;
-+} present_rows;
-+
-+extern "C" void presto_submit_rows(unsigned count, uint16_t *panel,
-+                                  const uint8_t *frame, const uint16_t *palette) {
-+    present_rows = {count, panel, frame, palette};
++void pd_begin_audio(void) {
++    mix_audio = true;
 +    sem_release(&core1_wake);
 +}
 +
-+extern "C" void presto_join_rows() {
++void pd_end_audio(void) {
++    sem_release(&core0_done);
 +    sem_acquire_blocking(&core1_done);
++    mix_audio = false;
++}
++
++// Keep core 1 and its instruction fetches out of XIP during a save.
++// Both acknowledgements run from SRAM. Core 0 requests parking only when
++// there are no audio, scene or scan jobs left.
++static bool park_request, parked;
++static void __no_inline_not_in_flash_func(park_worker)() {
++    uint32_t irq = save_and_disable_interrupts();
++    __atomic_store_n(&parked, true, __ATOMIC_RELEASE);
++    __sev();
++    while (__atomic_load_n(&park_request, __ATOMIC_ACQUIRE)) __wfe();
++    restore_interrupts(irq);
++    __atomic_store_n(&parked, false, __ATOMIC_RELEASE);
++    __sev();
++}
++
++static void request_park(bool value) {
++    __atomic_store_n(&park_request, value, __ATOMIC_RELEASE);
++    __sev();
++    while (__atomic_load_n(&parked, __ATOMIC_ACQUIRE) != value) __wfe();
++}
++
++// Advance the previous presentation while waiting for the renderer. Prioritize
++// a new job at each batch boundary. Never touch audio outside the BSP window.
++static void wait_with_scan(semaphore_t *event, bool audio = false) {
++    uint32_t last_mix = time_us_32();
++    if (audio) I_Pico_MixBlock();
++    while (!sem_try_acquire(event)) {
++        if (__atomic_load_n(&park_request, __ATOMIC_ACQUIRE)) park_worker();
++        if (audio && time_us_32() - last_mix >= 1000) {
++            last_mix = time_us_32();
++            I_Pico_MixBlock();
++        }
++        if (!presto_scan_step() && sem_acquire_timeout_us(event, 130)) break;
++    }
 +}
 +
  void pd_core1_loop() {
  #if PICO_ON_DEVICE
-     sem_acquire_blocking(&core1_wake);
-+    if (present_rows.count) {
-+        for (unsigned y = 0; y < present_rows.count; ++y)
-+            demo_present_indexed_row(present_rows.panel, y,
-+                present_rows.frame + y * SCREENWIDTH, present_rows.palette);
-+        present_rows.count = 0;
+-    sem_acquire_blocking(&core1_wake);
+-#if USE_CORE1_FOR_FLATS
+-    while (!sem_acquire_timeout_ms(&core1_do_flats, 1)) {
+-        SafeUpdateSound();
++    wait_with_scan(&core1_wake);
++    if (mix_audio) {
++        wait_with_scan(&core0_done, true);
 +        sem_release(&core1_done);
 +        return;
-+    }
- #if USE_CORE1_FOR_FLATS
-     while (!sem_acquire_timeout_ms(&core1_do_flats, 1)) {
-         SafeUpdateSound();
-@@ -3004,6 +3054,8 @@ void pd_start_save_pause(void) {
+     }
++#if USE_CORE1_FOR_FLATS
+     interp_in_use = true;
+     draw_visplanes(core1_fr_list);
+     interp_in_use = false;
+ #if USE_CORE1_FOR_REGULAR
+-    while (!sem_acquire_timeout_ms(&core1_do_regular, 1)) {
+-        SafeUpdateSound();
+-    }
++    wait_with_scan(&core1_do_regular);
+     draw_regular_columns(1);
+ #endif
+ #endif
+-    while (!sem_acquire_timeout_ms(&core0_done, 1)) {
+-        SafeUpdateSound();
+-    }
++    wait_with_scan(&core0_done);
+ #endif
+     sem_release(&core1_done);
+ }
+ 
+ #if PICO_ON_DEVICE
+-extern "C" {
+-#include "i_picosound.h"
+-}
+ static uint8_t old_video_type;
+ void pd_start_save_pause(void) {
++    presto_wait_rows();
+     I_PicoSoundFade(false);
+     while (!sem_available(&display_frame_freed) || I_PicoSoundFading()) {
+         I_UpdateSound();
+@@ -3004,16 +3082,22 @@ void pd_start_save_pause(void) {
      }
      next_video_type = VIDEO_TYPE_SAVING;
      sem_release(&render_frame_ready);
@@ -1055,8 +2255,13 @@ index 3192d65..d41767b 100644
      // need to be sure we've picked up the change
      while (!sem_available(&display_frame_freed)) {
          I_UpdateSound();
-@@ -3014,6 +3066,8 @@ void pd_start_save_pause(void) {
+     }
+     sem_acquire_blocking(&display_frame_freed);
++    request_park(true);
+ }
+ 
  void pd_end_save_pause(void) {
++    request_park(false);
      next_video_type = old_video_type;
      sem_release(&render_frame_ready);
 +    presto_trace_phase(6);
@@ -1064,6 +2269,13 @@ index 3192d65..d41767b 100644
      I_PicoSoundFade(true);
      while (I_PicoSoundFading()) {
          I_UpdateSound();
+@@ -3113,4 +3197,4 @@ void draw_cast_sprite(int sprite_lump) {
+     // bottom bit goes on the last 32 pixels of the other buffer
+     memcpy(render_frame_buffer + (MAIN_VIEWHEIGHT-32) * SCREENWIDTH, render_frame_buffer + (MAIN_VIEWHEIGHT - top) * SCREENWIDTH, (top + height - MAIN_VIEWHEIGHT) * SCREENWIDTH);
+ }
+-#endif
+\ No newline at end of file
++#endif
 diff --git a/src/pico/CMakeLists.txt b/src/pico/CMakeLists.txt
 index 4c470b0..489ed30 100644
 --- a/src/pico/CMakeLists.txt
@@ -1119,10 +2331,10 @@ index 1ac1e1f..f09ef55 100644
      if (uart_is_readable(uart_default)) {
          char c = uart_getc(uart_default);
 diff --git a/src/pico/i_picosound.c b/src/pico/i_picosound.c
-index 5b00701..b685f9d 100644
+index 5b00701..fd68c18 100644
 --- a/src/pico/i_picosound.c
 +++ b/src/pico/i_picosound.c
-@@ -32,7 +32,16 @@
+@@ -32,7 +32,27 @@
  
  #include "doomtype.h"
  #include "i_picosound.h"
@@ -1132,41 +2344,121 @@ index 5b00701..b685f9d 100644
 +#include <stdlib.h>
 +#include "piezo_mix.h"
 +extern int musicVolume, sfxVolume;
-+static int32_t mono_effects[512];
++#if PRESTO_CHIPTUNE
++#include "chip_mix.h"
++static struct chip_mix_state chip_output;
++// Same 10.3 ms block duration at half the synthesis rate. A fourth
++// buffer gives one extra block of slack using less RAM than 3 x 512.
++#define MIX_FRAMES 256
++#define MIX_BUFFERS 4
++#else
++#define MIX_FRAMES 512
++#define MIX_BUFFERS 3
 +static int music_gain, effects_gain;
++#endif
++static int32_t mono_effects[MIX_FRAMES];
 +#endif
 +extern void presto_speaker_init(audio_buffer_pool_t *, unsigned);
 +extern void presto_speaker_queue(audio_buffer_t *);
  #include "pico/binary_info.h"
  #include "hardware/gpio.h"
  
-@@ -329,12 +338,12 @@ static boolean I_Pico_SoundIsPlaying(int channel)
+@@ -48,7 +68,11 @@ static volatile enum {
+     FS_FADE_IN,
+     FS_SILENT,
+ } fade_state;
+-#define FADE_STEP 8 // must be power of 2
++#if PRESTO_CHIPTUNE
++#define FADE_STEP 16
++#else
++#define FADE_STEP 8
++#endif
+ uint16_t fade_level;
+ 
+ struct channel_s
+@@ -59,7 +83,9 @@ struct channel_s
+     uint32_t step;
+     uint8_t left, right; // 0-255
+     uint8_t decompressed_size;
+-#if SOUND_LOW_PASS
++#if PRESTO_CHIPTUNE
++    int8_t previous;
++#elif SOUND_LOW_PASS
+     uint8_t alpha256;
+ #endif
+     int8_t decompressed[ADPCM_SAMPLES_PER_BLOCK_SIZE];
+@@ -236,7 +262,9 @@ static boolean init_channel_for_sfx(channel_t *ch, const sfxinfo_t *sfxinfo, int
+     decompress_buffer(ch); // we need non-zero decompressed size if playing
+     ch->offset = 0;
+ 
+-#if SOUND_LOW_PASS
++#if PRESTO_CHIPTUNE
++    ch->previous = 0;
++#elif SOUND_LOW_PASS
+ //    const float dt = 1.0f / PICO_SOUND_SAMPLE_FREQ;
+ //    const float rc = 1.0f / (3.14f * sample_freq);
+ //    const float alpha = dt / (rc + dt);
+@@ -317,7 +345,7 @@ static int I_Pico_StartSound(should_be_const sfxinfo_t *sfxinfo, int channel, in
+ static void I_Pico_StopSound(int channel)
+ {
+     if (check_and_init_channel(channel)) {
+-
++        stop_channel(channel);
+     }
+ }
+ 
+@@ -329,12 +357,13 @@ static boolean I_Pico_SoundIsPlaying(int channel)
  
  static void I_Pico_UpdateSound(void)
  {
 -    if (!sound_initialized) return;
-+    if (!sound_initialized || get_core_num() != 0) return;
++    if (!get_core_num()) I_Pico_MixBlock();
++}
  
-     // todo note this is called from D_Main around the game loop, which is fast enough now but may not be.
-     //  we can either poll more frequently, or use IRQ but then we have to be careful with threading (both OPL and channels)
-     // todo hopefully at least we can run the AI fast enough.
+-    // todo note this is called from D_Main around the game loop, which is fast enough now but may not be.
+-    //  we can either poll more frequently, or use IRQ but then we have to be careful with threading (both OPL and channels)
+-    // todo hopefully at least we can run the AI fast enough.
 -    audio_buffer_t *buffer = take_audio_buffer(producer_pool, false);
++void I_Pico_MixBlock(void)
++{
++    if (!sound_initialized) return;
 +    audio_buffer_t *buffer = get_free_audio_buffer(producer_pool, false);
      if (buffer) {
          if (music_generator) {
              // todo think about volume; this already has a (<< 3) in it
-@@ -342,6 +351,10 @@ static void I_Pico_UpdateSound(void)
+@@ -342,6 +371,10 @@ static void I_Pico_UpdateSound(void)
          } else {
              memset(buffer->buffer->bytes, 0, buffer->buffer->size);
          }
 +#if PRESTO_PIEZO_GAIN
-+        assert(buffer->max_sample_count <= 512);
++        assert(buffer->max_sample_count <= MIX_FRAMES);
 +        memset(mono_effects, 0, buffer->max_sample_count * sizeof(*mono_effects));
 +#endif
          for(int ch=0; ch < NUM_SOUND_CHANNELS; ch++) {
              if (is_channel_playing(ch)) {
                  channel_t *channel = &channels[ch];
-@@ -364,8 +377,12 @@ static void I_Pico_UpdateSound(void)
+@@ -350,13 +383,19 @@ static void I_Pico_UpdateSound(void)
+                 int volr = channel->right/2;
+                 uint offset_end = channel->decompressed_size * 65536;
+                 assert(channel->offset < offset_end);
++#if !PRESTO_PIEZO_GAIN
+                 int16_t *samples = (int16_t *)buffer->buffer->bytes;
+-#if SOUND_LOW_PASS
++#endif
++#if !PRESTO_CHIPTUNE && SOUND_LOW_PASS
+                 int alpha256 = channel->alpha256;
+                 int beta256 = 256 - alpha256;
+                 int sample = channel->decompressed[channel->offset >> 16];
+ #endif
+                 for(int s=0;s<buffer->max_sample_count;s++) {
++#if PRESTO_CHIPTUNE
++                    mono_effects[s] += chip_effect(channel->decompressed, channel->previous,
++                                                   channel->offset, voll + volr);
++#else
+ #if !SOUND_LOW_PASS
+                     int sample = channel->decompressed[channel->offset >> 16];
+ #else
+@@ -364,11 +403,19 @@ static void I_Pico_UpdateSound(void)
                      //  of the world anyway, we could do this across all channels at once)
                      sample = (beta256 * sample + alpha256 * channel->decompressed[channel->offset >> 16]) / 256;
  #endif
@@ -1176,15 +2468,25 @@ index 5b00701..b685f9d 100644
                      *samples++ += sample * voll;
                      *samples++ += sample * volr;
 +#endif
++#endif
                      channel->offset += channel->step;
                      if (channel->offset >= offset_end) {
                          channel->offset -= offset_end;
-@@ -379,6 +396,26 @@ static void I_Pico_UpdateSound(void)
++#if PRESTO_CHIPTUNE
++                        channel->previous = channel->decompressed[channel->decompressed_size - 1];
++#endif
+                         decompress_buffer(channel);
+                         offset_end = channel->decompressed_size * 65536;
+                         if (channel->offset >= offset_end) {
+@@ -379,6 +426,30 @@ static void I_Pico_UpdateSound(void)
                  }
              }
          }
 +#if PRESTO_PIEZO_GAIN
 +        int16_t *pcm = (int16_t *)buffer->buffer->bytes;
++#if PRESTO_CHIPTUNE
++        chip_mix(&chip_output, pcm, mono_effects, buffer->max_sample_count, musicVolume, sfxVolume);
++#else
 +        int music_peak = 0, effects_peak = 0;
 +        for (unsigned i = 0; i < buffer->max_sample_count; ++i) {
 +            // The OPL renderer duplicates its mono output into both channels.
@@ -1203,10 +2505,11 @@ index 5b00701..b685f9d 100644
 +            pcm[2*i] = pcm[2*i+1] = v;
 +        }
 +#endif
++#endif
          buffer->sample_count = buffer->max_sample_count;
          if (fade_state == FS_SILENT) {
              memset(buffer->buffer->bytes, 0, buffer->buffer->size);
-@@ -402,7 +439,7 @@ static void I_Pico_UpdateSound(void)
+@@ -402,7 +473,7 @@ static void I_Pico_UpdateSound(void)
                  }
              }
          }
@@ -1215,7 +2518,7 @@ index 5b00701..b685f9d 100644
      }
  }
  
-@@ -420,33 +457,8 @@ static boolean I_Pico_InitSound(boolean _use_sfx_prefix)
+@@ -420,33 +491,12 @@ static boolean I_Pico_InitSound(boolean _use_sfx_prefix)
      int i;
      use_sfx_prefix = _use_sfx_prefix;
  
@@ -1240,17 +2543,45 @@ index 5b00701..b685f9d 100644
 -    gpio_set_drive_strength(PICO_AUDIO_I2S_DATA_PIN, GPIO_DRIVE_STRENGTH_12MA);
 -    gpio_set_drive_strength(PICO_AUDIO_I2S_CLOCK_PIN_BASE, GPIO_DRIVE_STRENGTH_12MA);
 -    gpio_set_drive_strength(PICO_AUDIO_I2S_CLOCK_PIN_BASE+1, GPIO_DRIVE_STRENGTH_12MA);
--#endif
++#if PRESTO_PIEZO_GAIN
++    producer_pool = audio_new_producer_pool(&producer_format, MIX_BUFFERS, MIX_FRAMES);
++#else
++    producer_pool = audio_new_producer_pool(&producer_format, 3, 512);
+ #endif
 -    // we want to pass thr
 -    bool ok = audio_i2s_connect_extra(producer_pool, false, 0, 0, NULL);
 -    assert(ok);
 -    audio_i2s_set_enabled(true);
 -
-+    producer_pool = audio_new_producer_pool(&producer_format, 3, 512);
 +    presto_speaker_init(producer_pool, PICO_SOUND_SAMPLE_FREQ);
      sound_initialized = true;
      return true;
  }
+diff --git a/src/pico/i_picosound.h b/src/pico/i_picosound.h
+index 1328f83..a712000 100644
+--- a/src/pico/i_picosound.h
++++ b/src/pico/i_picosound.h
+@@ -23,7 +23,10 @@
+ #include "pico.h"
+ typedef struct audio_buffer audio_buffer_t;
+ 
+-#if USE_EMU8950_OPL
++#if PRESTO_CHIPTUNE
++#include "chiptune.h"
++#define PICO_SOUND_SAMPLE_FREQ chip_rate
++#elif USE_EMU8950_OPL
+ #define PICO_SOUND_SAMPLE_FREQ 49716
+ #else
+ #define PICO_SOUND_SAMPLE_FREQ 44100
+@@ -36,6 +39,8 @@ typedef struct audio_buffer audio_buffer_t;
+ 
+ void I_PicoSoundSetMusicGenerator(void (*generator)(audio_buffer_t *buffer));
+ bool I_PicoSoundIsInitialized(void);
++// The caller owns the mixer and channel state until the block is queued.
++void I_Pico_MixBlock(void);
+ void I_PicoSoundFade(bool in);
+ bool I_PicoSoundFading(void);
+ #endif
 diff --git a/src/pico/i_timer.c b/src/pico/i_timer.c
 index e22699f..6e06b01 100644
 --- a/src/pico/i_timer.c
@@ -1265,7 +2596,7 @@ index e22699f..6e06b01 100644
  
  //
 diff --git a/src/pico/i_video.c b/src/pico/i_video.c
-index 15bb9d7..d024e90 100644
+index 15bb9d7..46c350c 100644
 --- a/src/pico/i_video.c
 +++ b/src/pico/i_video.c
 @@ -52,6 +52,7 @@
@@ -1389,7 +2720,7 @@ index 15bb9d7..d024e90 100644
                  }
              }
              next_pal = -1;
-@@ -980,139 +904,117 @@ void __no_inline_not_in_flash_func(new_frame_stuff)() {
+@@ -980,139 +904,137 @@ void __no_inline_not_in_flash_func(new_frame_stuff)() {
      }
  }
  
@@ -1433,32 +2764,22 @@ index 15bb9d7..d024e90 100644
 -        if ((int8_t) frame != last_frame_number) {
 -            last_frame_number = frame;
 -            new_frame_stuff();
-+extern void presto_submit_rows(unsigned, uint16_t *, const uint8_t *, const uint16_t *);
-+extern void presto_join_rows(void);
-+
-+void presto_present(bool compose_menu, bool intermission, bool allow_worker) {
-+    static bool had_borders;
-+    static uint32_t line[SCREENWIDTH / 2];
-+    static uint16_t menu_line[SCREENWIDTH];
-+    static uint16_t offsets[VPATCHLIST_COUNT_FRAMEBUFFER];
-+    unsigned next_menu_y = 0;
-+    if (compose_menu) memset(offsets, 0, sizeof(offsets));
-+    new_frame_stuff();
-+    if (display_video_type < VIDEO_TYPE_DOUBLE) return;
-+    if (intermission && !had_borders) {
-+        uint16_t *panel = presto_panel_pixels();
-+        unsigned bottom = demo_menu_row(SCREENHEIGHT);
-+        memset(panel, 0, demo_menu_row(0) * 240 * sizeof(*panel));
-+        memset(panel + bottom * 240, 0, (240 - bottom) * 240 * sizeof(*panel));
-+    }
-+    had_borders = intermission;
-+    unsigned prefix = 0;
-+    if (!PRESTO_FRAME_REFERENCE && allow_worker && !compose_menu && !intermission && display_video_type == VIDEO_TYPE_DOUBLE) {
-+        // Leave the last scene row in the compositor scratch line for the status bar.
-+        while (prefix + 1 < MAIN_VIEWHEIGHT && !vpatchlists->vpatch_starters[prefix]) ++prefix;
-+        if (prefix) {
-+            presto_submit_rows(prefix, presto_panel_pixels(), frame_buffer[display_frame_index], palette);
-+            I_UpdateSound();
++static inline void compose_scanline(uint32_t *line, int scanline) {
++    scanline_funcs[display_video_type](line, scanline);
++    if (display_video_type >= FIRST_VIDEO_TYPE_WITH_OVERLAYS) {
++        assert(scanline < count_of(vpatchlists->vpatch_starters));
++        int prev = 0;
++        for (int vp = vpatchlists->vpatch_starters[scanline]; vp;) {
++            int next = vpatchlists->vpatch_next[vp];
++            while (vpatchlists->vpatch_next[prev] && vpatchlists->vpatch_next[prev] < vp) {
++                prev = vpatchlists->vpatch_next[prev];
++            }
++            assert(prev != vp);
++            assert(vpatchlists->vpatch_next[prev] != vp);
++            vpatchlists->vpatch_next[vp] = vpatchlists->vpatch_next[prev];
++            vpatchlists->vpatch_next[prev] = vp;
++            prev = vp;
++            vp = next;
          }
 -
 -        DEBUG_PINS_SET(scanline_copy, 1);
@@ -1480,17 +2801,7 @@ index 15bb9d7..d024e90 100644
 -                    vpatchlists->vpatch_next[prev] = vp;
 -                    prev = vp;
 -                    vp = next;
-+    }
-+    for (int scanline = prefix; scanline < SCREENHEIGHT; ++scanline) {
-+        scanline_funcs[display_video_type](line, scanline);
-+        if (display_video_type >= FIRST_VIDEO_TYPE_WITH_OVERLAYS) {
-+            assert(scanline < count_of(vpatchlists->vpatch_starters));
-+            int prev = 0;
-+            for (int vp = vpatchlists->vpatch_starters[scanline]; vp;) {
-+                int next = vpatchlists->vpatch_next[vp];
-+                while (vpatchlists->vpatch_next[prev] && vpatchlists->vpatch_next[prev] < vp) {
-+                    prev = vpatchlists->vpatch_next[prev];
-                 }
+-                }
 -                vpatchlist_t *overlays = vpatchlists->overlays[display_overlay_index];
 -                prev = 0;
 -                for (int vp = vpatchlists->vpatch_next[prev]; vp; vp = vpatchlists->vpatch_next[prev]) {
@@ -1503,25 +2814,18 @@ index 15bb9d7..d024e90 100644
 -                    } else {
 -                        vpatchlists->vpatch_next[prev] = vpatchlists->vpatch_next[vp];
 -                    }
-+                assert(prev != vp);
-+                assert(vpatchlists->vpatch_next[prev] != vp);
-+                vpatchlists->vpatch_next[vp] = vpatchlists->vpatch_next[prev];
-+                vpatchlists->vpatch_next[prev] = vp;
+-                }
++        vpatchlist_t *overlays = vpatchlists->overlays[display_overlay_index];
++        prev = 0;
++        for (int vp = vpatchlists->vpatch_next[prev]; vp; vp = vpatchlists->vpatch_next[prev]) {
++            patch_t *patch = resolve_vpatch_handle(overlays[vp].entry.patch_handle);
++            int yoff = scanline - overlays[vp].entry.y;
++            if (yoff < vpatch_height(patch)) {
++                vpatchlists->vpatch_doff[vp] = draw_vpatch((uint16_t*)(line), patch, &overlays[vp],
++                                                           vpatchlists->vpatch_doff[vp]);
 +                prev = vp;
-+                vp = next;
-+            }
-+            vpatchlist_t *overlays = vpatchlists->overlays[display_overlay_index];
-+            prev = 0;
-+            for (int vp = vpatchlists->vpatch_next[prev]; vp; vp = vpatchlists->vpatch_next[prev]) {
-+                patch_t *patch = resolve_vpatch_handle(overlays[vp].entry.patch_handle);
-+                int yoff = scanline - overlays[vp].entry.y;
-+                if (yoff < vpatch_height(patch)) {
-+                    vpatchlists->vpatch_doff[vp] = draw_vpatch((uint16_t*)(line), patch, &overlays[vp],
-+                                                               vpatchlists->vpatch_doff[vp]);
-+                    prev = vp;
-+                } else {
-+                    vpatchlists->vpatch_next[prev] = vpatchlists->vpatch_next[vp];
-                 }
++            } else {
++                vpatchlists->vpatch_next[prev] = vpatchlists->vpatch_next[vp];
              }
 -            uint16_t *p = (uint16_t *) buffer->data;
 -            p[0] = video_doom_offset_raw_run;
@@ -1550,37 +2854,25 @@ index 15bb9d7..d024e90 100644
 -#else
 -        buffer = scanvideo_begin_scanline_generation(false);
 -#endif
--    }
+     }
 -#if USE_INTERP
 -    if (interp_updated && need_save) {
 -        interp_restore_static(interp0, &interp0_save);
 -        interp_restore_static(interp1, &interp1_save);
-+        if (!(scanline & 31)) I_UpdateSound();
-+        bool hud = display_video_type == VIDEO_TYPE_DOUBLE;
-+        if (!compose_menu && !intermission) {
-+            presto_panel_row(scanline, (const uint16_t *)line, hud);
-+            continue;
-+        }
-+        unsigned start = intermission ? demo_menu_row(scanline) : demo_row_start(scanline, hud);
-+        unsigned end = intermission ? demo_menu_row(scanline + 1) : demo_row_start(scanline + 1, hud);
-+        for (unsigned dy = start; dy < end; ++dy) {
-+            const uint16_t *pixels = (const uint16_t *)line;
-+            if (compose_menu && dy >= 30 && dy < 210) {
-+                unsigned sy = ((dy - 30) * 10 + 4) / 9;
-+                while (next_menu_y < sy) presto_menu_row(menu_line, next_menu_y++, offsets);
-+                memcpy(menu_line, line, sizeof(menu_line));
-+                presto_menu_row(menu_line, next_menu_y++, offsets);
-+                M_CheatLabelsRow(menu_line, sy, palette);
-+                pixels = menu_line;
-+            }
-+            demo_pack_row(presto_panel_pixels() + dy * 240, pixels);
-+        }
++}
++
++#include "scan_worker.inc"
++
++// Menus, wipes and other single-buffer modes have to finish on core 0.
++// Keep servicing audio while waiting for scanout to release their rows.
++static void wait_until_read(uint32_t origin, unsigned end) {
++    while (PRESTO_SCAN_SYNC && !scan_can_write(origin, presto_panel_scan_rows(), end)) {
++        I_UpdateSound();
++        tight_loop_contents();
      }
 -#endif
-+    if (prefix) presto_join_rows();
-+    presto_frame_done();
  }
- #pragma GCC pop_options
+-#pragma GCC pop_options
  
 -#if PICO_ON_DEVICE
 -#define LOW_PRIO_IRQ 31
@@ -1594,9 +2886,68 @@ index 15bb9d7..d024e90 100644
 -#else
 -    nvic_hw->ispr[LOW_PRIO_IRQ / 32] = 1 << (LOW_PRIO_IRQ % 32);
 -#endif
--}
++void presto_present(bool compose_menu, bool intermission, bool allow_worker) {
++    static bool had_borders;
++    static uint32_t line[SCREENWIDTH / 2];
++    static uint16_t menu_line[SCREENWIDTH];
++    static uint16_t offsets[VPATCHLIST_COUNT_FRAMEBUFFER];
++    unsigned next_menu_y = 0;
++    presto_wait_rows();
++    if (compose_menu) memset(offsets, 0, sizeof(offsets));
++    new_frame_stuff();
++    if (display_video_type < VIDEO_TYPE_DOUBLE) return;
++    bool clear_border = intermission && !had_borders;
++    had_borders = intermission;
++    if (PRESTO_SCAN_SYNC && allow_worker && !compose_menu && !intermission && display_video_type == VIDEO_TYPE_DOUBLE) {
++        // The LED sampler reads the last complete panel before we hand it
++        // to core 1. No concurrent reads from rows being rewritten.
++        presto_frame_done();
++        scan_job.next = 0;
++        scan_job.late = false;
++        __atomic_store_n(&scan_job.pending, true, __ATOMIC_RELEASE);
++        __sev();
++        return;
++    }
++    const uint32_t origin = scan_origin(presto_panel_scan_rows());
++    bool late = false;
++    if (clear_border) {
++        wait_until_read(origin, demo_menu_row(0));
++        memset(presto_panel_pixels(), 0, demo_menu_row(0) * 240 * sizeof(uint16_t));
++        late = scan_deadline_passed(origin, presto_panel_scan_rows(), 0);
++    }
++    for (int scanline = 0; scanline < SCREENHEIGHT; ++scanline) {
++        compose_scanline(line, scanline);
++        if (!(scanline & 31)) I_UpdateSound();
++        const bool hud = display_video_type == VIDEO_TYPE_DOUBLE;
++        unsigned start = intermission ? demo_menu_row(scanline) : demo_row_start(scanline, hud);
++        unsigned end = intermission ? demo_menu_row(scanline + 1) : demo_row_start(scanline + 1, hud);
++        wait_until_read(origin, end);
++        for (unsigned dy = start; dy < end; ++dy) {
++            const uint16_t *pixels = (const uint16_t *)line;
++            if (compose_menu && dy >= 30 && dy < 210) {
++                unsigned sy = ((dy - 30) * 10 + 4) / 9;
++                while (next_menu_y < sy) presto_menu_row(menu_line, next_menu_y++, offsets);
++                memcpy(menu_line, line, sizeof(menu_line));
++                presto_menu_row(menu_line, next_menu_y++, offsets);
++                M_CheatLabelsRow(menu_line, sy, palette);
++                pixels = menu_line;
++            }
++            demo_pack_row(presto_panel_pixels() + dy * 240, pixels);
++        }
++        if (end > start && scan_deadline_passed(origin, presto_panel_scan_rows(), start)) late = true;
++    }
++    if (clear_border) {
++        unsigned bottom = demo_menu_row(SCREENHEIGHT);
++        wait_until_read(origin, 240);
++        memset(presto_panel_pixels() + bottom * 240, 0, (240 - bottom) * 240 * sizeof(uint16_t));
++        if (scan_deadline_passed(origin, presto_panel_scan_rows(), bottom)) late = true;
++    }
++    if (late) count_risk();
++    presto_frame_done();
+ }
 -#endif
--
++#pragma GCC pop_options
+ 
 -//static semaphore_t init_sem;
 -static void core1() {
 -#if !PICO_ON_DEVICE
@@ -1629,6 +2980,134 @@ index 15bb9d7..d024e90 100644
  }
  
  #if PICO_RP2350
+diff --git a/src/pico/picoflash.c b/src/pico/picoflash.c
+index 42edff7..b5a60b3 100644
+--- a/src/pico/picoflash.c
++++ b/src/pico/picoflash.c
+@@ -8,6 +8,10 @@
+ 
+ #include "picoflash.h"
+ #include "pico/bootrom.h"
++#if PRESTO_SYS_CLK_MHZ > 150
++#include "hardware/structs/qmi.h"
++#include "hardware/sync.h"
++#endif
+ 
+ #define FLASH_BLOCK_ERASE_CMD 0xd8
+ 
+@@ -48,10 +52,22 @@ void __no_inline_not_in_flash_func(picoflash_sector_program)(uint32_t flash_offs
+ 
+     __compiler_memory_barrier();
+ 
++#if PRESTO_SYS_CLK_MHZ > 150
++    // Boot2 can restore the boot clock divider. Preserve the live read timing
++    // across each save sector while core 1 is parked and IRQs are disabled.
++    const uint32_t saved_timing = qmi_hw->m[0].timing;
++#endif
+     connect_internal_flash();
+     flash_exit_xip();
+     flash_range_erase(flash_offs, FLASH_SECTOR_SIZE, FLASH_BLOCK_SIZE, FLASH_BLOCK_ERASE_CMD);
+     flash_range_program(flash_offs, data, FLASH_SECTOR_SIZE);
+     flash_flush_cache(); // Note this is needed to remove CSn IO force as well as cache flushing
+     flash_enable_xip_via_boot2(boot2_copyout);
++#if PRESTO_SYS_CLK_MHZ > 150
++    __dsb();
++    qmi_hw->m[0].timing = saved_timing;
++    (void)qmi_hw->m[0].timing;
++    __dsb();
++    __isb();
++#endif
+ }
+diff --git a/src/picodoom.h b/src/picodoom.h
+index d04e040..73b73fc 100644
+--- a/src/picodoom.h
++++ b/src/picodoom.h
+@@ -22,6 +22,8 @@ extern volatile uint8_t interp_in_use;
+ void pd_init();
+ void pd_core1_loop();
+ void pd_begin_frame();
++void pd_begin_audio(void);
++void pd_end_audio(void);
+ void pd_add_column(pd_column_type type);
+ void pd_add_masked_columns(uint8_t *ys, int seg_count);
+ void pd_add_plane_column(int x, int yl, int yh, fixed_t scale, int floor, int fd_num);
+diff --git a/src/tiny_huff.c b/src/tiny_huff.c
+index ca62109..e246005 100644
+--- a/src/tiny_huff.c
++++ b/src/tiny_huff.c
+@@ -277,9 +277,10 @@ int __not_in_flash_func(th_make_prefix_length_table)(th_decoder decoder, uint8_t
+     memset(prefix_lengths, 0, 256);
+     for(int length=1; length<=max_length;length++) {
+         for(;code < decoder[TH_IDX_CEILING];code++) {
+-            for(int i=0;i < (1u << (8-length)); i++) {
+-                prefix_lengths[reverse8[i | (code << (8-length))]] = length;
+-            }
++            // All suffixes of this prefix occupy one regular stride.
++            unsigned first = th_reverse_prefix(code, length);
++            for (unsigned i = first; i < 256; i += 1u << length)
++                prefix_lengths[i] = length;
+         }
+         code <<= 1;
+         decoder += 2;
+diff --git a/src/tiny_huff.h b/src/tiny_huff.h
+index e6dc19c..4719554 100644
+--- a/src/tiny_huff.h
++++ b/src/tiny_huff.h
+@@ -226,6 +226,18 @@ static inline uint8_t th_decode(th_decoder decoder, th_bit_input *bi) {
+ }
+ 
+ extern const uint8_t reverse8[256];
++// The prefix is read least-significant bit first. Reverse just the
++// consumed bits without a second flash table lookup on Cortex-M33.
++static inline uint th_reverse_prefix(uint code, unsigned length) {
++#if defined(__ARM_ARCH_8M_MAIN__)
++    uint reversed;
++    __asm__("rbit %0, %1" : "=r"(reversed) : "r"(code));
++    return reversed >> (32u - length);
++#else
++    return reverse8[(uint8_t)(code << (8 - length))];
++#endif
++}
++
+ int th_make_prefix_length_table(th_decoder decoder, uint8_t *prefix_lengths);
+ static inline uint8_t th_decode_table_special(th_decoder decoder, const uint8_t *prefix_lengths, th_bit_input *bi) {
+     assert(decoder[0] > 1); // we should be called for the empty decoder case
+@@ -244,7 +256,7 @@ static inline uint8_t th_decode_table_special(th_decoder decoder, const uint8_t
+     const uint8_t *symbols = (uint8_t *)(decoder + decoder[0]);
+     if (length) {
+         assert(length <= 8);
+-        code = reverse8[(uint8_t)(code << (8 - length))];
++        code = th_reverse_prefix(code, length);
+         assert(code < decoder[TH_IDX_CEILING + 2*length-1]);
+ #if TH_USE_ACCUM
+         bi->bits -= length;
+@@ -271,7 +283,7 @@ static inline uint8_t th_decode_table_special(th_decoder decoder, const uint8_t
+     uint max_code_length = (decoder[0] - 1)/2;
+     length = 8;
+ #endif
+-    code = reverse8[code];
++    code = th_reverse_prefix(code, 8);
+     decoder += 17;
+     do {
+         code = (code << 1u) | th_bit(bi);
+@@ -303,7 +315,7 @@ static inline uint16_t th_decode_table_special_16(th_decoder decoder, const uint
+     const uint16_t *symbols = (uint16_t *)(decoder + decoder[0]);
+     if (length) {
+         assert(length <= 8);
+-        code = reverse8[(uint8_t)(code << (8 - length))];
++        code = th_reverse_prefix(code, length);
+         assert(code < decoder[TH_IDX_CEILING + 2*length-1]);
+ #if TH_USE_ACCUM
+         bi->bits -= length;
+@@ -330,7 +342,7 @@ static inline uint16_t th_decode_table_special_16(th_decoder decoder, const uint
+     uint max_code_length = (decoder[0] - 1)/2;
+     length = 8;
+ #endif
+-    code = reverse8[code];
++    code = th_reverse_prefix(code, 8);
+     decoder += 17;
+     do {
+         code = (code << 1u) | th_bit(bi);
 diff --git a/src/v_video.c b/src/v_video.c
 index 56da298..d5f0a5e 100644
 --- a/src/v_video.c
