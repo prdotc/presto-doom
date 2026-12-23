@@ -2,11 +2,11 @@
 
 **Can it run DOOM? Hell yea, the Presto can!** Load up your favorite WAD on the Pimoroni Presto, plug in the Qw/ST Pad, hear the shotgun through the built-in speaker, watch the rear LEDs go red when you blow up demons with your rocket launcher, turn on God Mode through the Options menu and play Doom across the entire square screen.
 
-[<img src="images/presto-doom.jpg" width="35.1%" alt="DOOM on the Presto with the Qw/ST Pad connected">](https://youtu.be/rSuziINoNgs) [<img src="images/presto-doom-gameplay.gif" width="62.4%" alt="Firing a rocket in DOOM as the Presto’s rear LEDs light up red">](images/presto-doom-gameplay.mp4)
+[<img src="images/presto-doom.jpg" width="35.1%" alt="DOOM on the Presto with the Qw/ST Pad connected">](https://youtu.be/znX8UtlVZnQ) [<img src="images/presto-doom-gameplay.gif" width="62.4%" alt="Running up the stairs and coming face to face with an imp in DOOM on the Presto">](images/presto-doom-gameplay.mp4)
 
-[Watch on YouTube](https://youtu.be/rSuziINoNgs) · [Gameplay MP4 (60 FPS, 21 seconds, silent)](images/presto-doom-gameplay.mp4) · [Download the 60 FPS GIF](images/presto-doom-gameplay-60fps.gif)
+[Watch on YouTube](https://youtu.be/znX8UtlVZnQ) · [Gameplay MP4 (60 FPS, 20 seconds, with sound)](images/presto-doom-gameplay.mp4) · [Download the 60 FPS GIF](images/presto-doom-gameplay-60fps.gif)
 
-*I filmed this on my Presto before the 250 MHz update. The camera recorded at 60 FPS. The loop above plays at 30 FPS.*
+*Watch the glow behind my Presto turn red when I get hit. Click the 30 FPS loop to see the full clip at 60 FPS with sound.*
 
 - Native C and C++ DOOM port for the Presto’s RP2350B.
 - Builds on Graham Sanderson’s [embedded port of Chocolate Doom](https://github.com/kilograham/rp2040-doom).
